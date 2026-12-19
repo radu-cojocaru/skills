@@ -822,7 +822,10 @@ cleanup_step() {
             json_file_or "$ORPHANS" '[]' | jq -r '.[]'
             if [[ -d "$STATE_DIR/alerted" ]]; then
               # `|| true`: no ticket markers (only error:/needs_setup: ones) is not an error under pipefail.
-              find "$STATE_DIR/alerted" -type f -printf '%f\n' | sed -n 's/^[a-z_]*://p' | { grep '#' || true; } | sed 's|__|/|g'
+              # A marker spells each "/" of the key "__". Only the first two
+              # (after the host and the owner) are decoded: a GitHub repo
+              # name may itself hold "__".
+              find "$STATE_DIR/alerted" -type f -printf '%f\n' | sed -n 's/^[a-z_]*://p' | { grep '#' || true; } | sed 's|__|/|; s|__|/|'
             fi; } | sort -u)
   for key in $keys; do
     full=${key%#*}; n=${key#*#}
