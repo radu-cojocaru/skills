@@ -3,19 +3,20 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { record, prFor } from "./record.mjs";
+import { record, prFor, repoKey } from "./record.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const NOW = "2026-10-15T12:05:01Z";
-const REPO = "owner/app";
+const NWO = "owner/app";
+const REPO = `github.com/${NWO}`;
 
 function issue(number, labels, extra = {}) {
   return {
-    repository: { nameWithOwner: REPO, name: "app" },
+    repository: { nameWithOwner: NWO, name: "app" },
     number,
     title: `Ticket ${number}`,
     labels: labels.map((name) => ({ name })),
-    url: `https://github.com/${REPO}/issues/${number}`,
+    url: `https://github.com/${NWO}/issues/${number}`,
     ...extra,
   };
 }
@@ -36,7 +37,7 @@ test("idle tick: nothing changes, no events, snapshot unchanged", () => {
 });
 
 test("a claim is one claimed event with the launch's agent and model", () => {
-  const launches = [{ full: REPO, repo: "app", issue: 42, name: "ship-42-ticket-42", model: "opus" }];
+  const launches = [{ repo: REPO, issue: 42, name: "ship-42-ticket-42", model: "opus" }];
   const out = run({ issues: [issue(42, ["agent:working"])], launches });
   assert.deepEqual(types(out.events), ["claimed"]);
   assert.equal(out.events[0].agent, "ship-42-ticket-42");
@@ -162,7 +163,7 @@ test("the same issue number in two repos is two runs", () => {
   const other = { ...issue(42, ["agent:working"]), repository: { nameWithOwner: "owner/web", name: "web" } };
   const out = run({ issues: [issue(42, ["agent:working"]), other] });
   assert.deepEqual(types(out.events), ["claimed", "claimed"]);
-  assert.deepEqual(Object.keys(out.snapshot).sort(), ["owner/app#42", "owner/web#42"]);
+  assert.deepEqual(Object.keys(out.snapshot).sort(), ["github.com/owner/app#42", "github.com/owner/web#42"]);
   const outAgain = run({ snapshot: out.snapshot, issues: [issue(42, ["agent:review"]), other] });
   assert.deepEqual(outAgain.events.map((e) => [e.type, e.repo]), [["review", REPO]]);
 });
@@ -172,4 +173,39 @@ test("the CLI reads stdin and writes {snapshot, events}", () => {
   const out = JSON.parse(execFileSync("node", [join(here, "record.mjs")], { input, encoding: "utf8" }));
   assert.deepEqual(types(out.events), ["claimed"]);
   assert.ok(out.snapshot[`${REPO}#1`]);
+});
+
+test("repoKey: an old owner/repo key gains github.com; a key with a host is kept", () => {
+  assert.equal(repoKey("owner/app"), "github.com/owner/app");
+  assert.equal(repoKey("owner/app#42"), "github.com/owner/app#42");
+  assert.equal(repoKey("github.com/owner/app#42"), "github.com/owner/app#42");
+  assert.equal(repoKey("gitlab.example.com/group/sub/project#3"), "gitlab.example.com/group/sub/project#3");
+  // A dotless host still has three or more segments.
+  assert.equal(repoKey("gitlab/group/project"), "gitlab/group/project");
+});
+
+test("old-format snapshot, lookups, prs and launches read under the host key", () => {
+  const snapshot = { [`${NWO}#42`]: { labels: ["agent:working"], title: "Ticket 42", url: "u" } };
+  const prs = { [NWO]: [{ number: 7, title: "Ticket 42", body: "Fixes #42", url: "pr7", headRefName: "x" }] };
+  // Moving to review with the PR: the old snapshot entry is the same ticket, so no claimed event.
+  const out = run({ snapshot, issues: [issue(42, ["agent:review"])], prs });
+  assert.deepEqual(types(out.events), ["review", "pr_opened"]);
+  assert.equal(out.events[0].repo, REPO);
+  assert.deepEqual(Object.keys(out.snapshot), [`${REPO}#42`]);
+
+  const closed = run({ snapshot, lookups: { [`${NWO}#42`]: { state: "CLOSED", stateReason: "NOT_PLANNED", labels: [] } } });
+  assert.deepEqual(types(closed.events), ["closed"]);
+  assert.equal(closed.events[0].repo, REPO);
+
+  const launches = [{ full: NWO, repo: "app", issue: 42, name: "ship-42-old", model: "opus" }];
+  const claimed = run({ issues: [issue(42, ["agent:working"])], launches });
+  assert.equal(claimed.events[0].agent, "ship-42-old");
+});
+
+test("a nested non-GitHub key is one ticket key, split at its last #", () => {
+  const key = "gitlab.example.com/group/sub/project";
+  const out = run({ issues: [{ ...issue(3, ["agent:working"]), repo_key: key, url: "https://gitlab.example.com/group/sub/project/-/issues/3" }] });
+  assert.deepEqual(Object.keys(out.snapshot), [`${key}#3`]);
+  assert.equal(out.events[0].repo, key);
+  assert.equal(out.events[0].issue, 3);
 });

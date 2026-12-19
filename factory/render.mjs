@@ -6,6 +6,7 @@
 
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { repoKey } from "./record.mjs";
 
 const ENDINGS = new Set(["merged", "closed", "held", "failed"]);
 // Events that report on a ticket without a run having started (a refused
@@ -13,10 +14,17 @@ const ENDINGS = new Set(["merged", "closed", "held", "failed"]);
 const NO_START = new Set(["error", "needs_setup"]);
 const RECENT = 50;
 
+/** Events written before repo keys had hosts name the repo "<owner>/<repo>";
+ *  they read as "github.com/<owner>/<repo>" so a run's history joins up.
+ *  events.jsonl itself is never rewritten. */
+export function normalizeEvents(events) {
+  return events.map((e) => (e.repo ? { ...e, repo: repoKey(e.repo) } : e));
+}
+
 export function buildRuns(events, now = Date.now()) {
   const open = new Map(); // key -> run in progress
   const runs = [];
-  for (const e of events) {
+  for (const e of normalizeEvents(events)) {
     if (!e.repo || e.issue === undefined || e.issue === null) continue;
     const key = `${e.repo}#${e.issue}`;
     let run = open.get(key);
@@ -102,12 +110,18 @@ function prLink(run) {
   return run.pr ? link(run.pr.url, `PR #${run.pr.number}`) : "—";
 }
 
-function repoShort(repo) {
-  return repo.includes("/") ? repo.split("/")[1] : repo;
+/** The repo's name: the last segment of its key. */
+export function repoShort(repo) {
+  return String(repo).split("/").pop();
+}
+
+/** What setup-repo.sh takes for a repo: owner/repo on GitHub, else the key. */
+function setupArg(repo) {
+  return repo.startsWith("github.com/") ? repo.slice("github.com/".length) : repo;
 }
 
 export function render(state, now = Date.now()) {
-  const events = state.events ?? [];
+  const events = normalizeEvents(state.events ?? []);
   const runs = buildRuns(events, now);
   const running = runs.filter((r) => !r.ended);
   const ended = runs.filter((r) => r.ended).sort((a, b) => Date.parse(b.ended) - Date.parse(a.ended)).slice(0, RECENT);
@@ -141,7 +155,7 @@ export function render(state, now = Date.now()) {
   for (const r of failed) needs.push(`<li class="bad"><b>failed</b> ${esc(repoShort(r.repo))} ${issueLink(r)} ${esc(r.title)} — ${esc(r.reason ?? "")} <small>${esc(relative(r.ended, now))}</small>. Relabel <code>agent:ready</code> to retry.</li>`);
   for (const r of held) needs.push(`<li class="warn"><b>held</b> ${esc(repoShort(r.repo))} ${issueLink(r)} ${prLink(r)} ${esc(r.title)} — ${esc(r.reason ?? "merge gate")} <small>${esc(relative(r.ended, now))}</small>. The repo is blocked until it is merged or closed.</li>`);
   for (const r of orphans) needs.push(`<li class="warn"><b>no agent</b> ${esc(repoShort(r.repo))} ${issueLink(r)} ${esc(r.title)} — ${esc(r.orphan)}. The repo is blocked until it is dealt with.</li>`);
-  for (const e of needsSetup.values()) needs.push(`<li class="warn"><b>needs setup</b> ${esc(e.repo)} — run <code>setup-repo.sh ${esc(e.repo)}</code>. The repo is blocked until it is set up.</li>`);
+  for (const e of needsSetup.values()) needs.push(`<li class="warn"><b>needs setup</b> ${esc(e.repo)} — run <code>setup-repo.sh ${esc(setupArg(e.repo))}</code>. The repo is blocked until it is set up.</li>`);
 
   return `<!doctype html>
 <html lang="en">

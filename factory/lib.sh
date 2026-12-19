@@ -71,6 +71,134 @@ owner() {
   echo "$OWNER"
 }
 
+# ------------------------------------------------------------ repo keys
+#
+# Every repo is keyed <host>/<full-path>: github.com/<owner>/<repo>, or
+# gitlab.example.com/group/sub/project. Ticket keys are <repo key>#<n>.
+# Keys written before this scheme were <owner>/<repo>; migrate_state rewrites
+# them, and normalize_key reads one that slipped through.
+
+# repo_host <key>: the host segment. repo_path <key>: the rest, the forge's
+# full path (owner/repo on GitHub, what gh's --repo takes).
+repo_host() { echo "${1%%/*}"; }
+repo_path() { echo "${1#*/}"; }
+
+# normalize_key <key>: an old <owner>/<repo>[#n] key as github.com/<owner>/<repo>[#n];
+# a key that has a host already, unchanged. Old by shape: exactly two
+# segments, and no dot in the first (GitHub logins cannot hold one; a host
+# without a dot still has three or more segments).
+normalize_key() {
+  local k=$1 rest=${1#*/}
+  if [[ "$k" == */* && "$rest" != */* && "${k%%/*}" != *.* ]]; then
+    echo "github.com/$k"
+  else
+    echo "$k"
+  fi
+}
+
+# The same rule in jq, for keys inside state files: `"$JQ_NORMALIZE_KEY ..."`.
+# shellcheck disable=SC2016
+JQ_NORMALIZE_KEY='def normalize_key: if (split("/") | length) == 2 and ((split("/")[0]) | contains(".") | not) then "github.com/" + . else . end;'
+
+# clone_dir <key>: where the repo is cloned. A GitHub repo stays at
+# $REPOS_DIR/<repo>, where clones lived before keys had hosts; any other
+# forge at $REPOS_DIR/<host>/<full-path>.
+clone_dir() {
+  local key=$1
+  if [[ "$(repo_host "$key")" == "github.com" ]]; then
+    echo "$REPOS_DIR/${key##*/}"
+  else
+    echo "$REPOS_DIR/$key"
+  fi
+}
+
+# repo_url <key>: the repo's web page.
+repo_url() {
+  echo "https://$1"
+}
+
+# ticket_url <key> issue|pr <n>: an issue's or a PR's web page. Prefer the
+# url gh returned where there is one. GitLab spells them /-/issues/<n> and
+# /-/merge_requests/<n>.
+ticket_url() {
+  local key=$1 kind=$2 n=$3
+  if [[ "$(repo_host "$key")" == "github.com" ]]; then
+    case "$kind" in
+      pr) echo "https://$key/pull/$n" ;;
+      *) echo "https://$key/issues/$n" ;;
+    esac
+  else
+    case "$kind" in
+      pr) echo "https://$key/-/merge_requests/$n" ;;
+      *) echo "https://$key/-/issues/$n" ;;
+    esac
+  fi
+}
+
+# migrate_state <owner>: rewrite state written before keys had hosts.
+# Idempotent: it finds old entries by shape, so it runs at the start of every
+# tick and --cleanup, before anything reads state, and changes nothing once
+# done. Call it holding the tick's lock. events.jsonl is history and is left
+# as written: render.mjs reads its old keys as GitHub ones.
+#   setup/<repo>                   -> setup/github.com/<owner>/<repo>
+#   launches.json .full/.repo      -> .repo = github.com/<owner>/<repo>, no .full
+#   resumes.json, snapshot.json    keys <owner>/<repo>#n -> github.com/<owner>/<repo>#n
+#   orphans.json                   the same, for its entries
+#   alerted/<kind>:<owner>__<repo>[#n] -> alerted/<kind>:github.com__<owner>__<repo>[#n]
+migrate_state() {
+  local owner=$1 f name kind rest target old new
+  # Setup markers: an old one is a plain file directly under setup/; new ones
+  # sit under setup/<host>/, a directory.
+  if [[ -d "$STATE_DIR/setup" ]]; then
+    for f in "$STATE_DIR/setup"/*; do
+      [[ -f "$f" ]] || continue
+      target="$STATE_DIR/setup/github.com/$owner/$(basename "$f")"
+      if [[ -e "$target" ]]; then
+        rm -f "$f"
+      else
+        mkdir -p "$(dirname "$target")"
+        mv "$f" "$target"
+      fi
+      log "migrate: setup/$(basename "$f") -> setup/github.com/$owner/$(basename "$f")"
+    done
+  fi
+
+  _migrate_json() {
+    local file="$STATE_DIR/$1" filter=$2
+    [[ -f "$file" ]] || return 0
+    old=$(jq -cS . "$file")
+    new=$(jq -cS --arg owner "$owner" "$JQ_NORMALIZE_KEY $filter" <<<"$old")
+    if [[ "$new" != "$old" ]]; then
+      jq . <<<"$new" >/dev/null   # never write what does not parse
+      write_atomic "$file" <<<"$new"
+      log "migrate: $1 rewritten with host keys"
+    fi
+  }
+  _migrate_json launches.json 'map(
+      (if .full then (.full | normalize_key)
+       elif ((.repo // "") | contains("/")) then (.repo | normalize_key)
+       else "github.com/\($owner)/\(.repo)" end) as $k
+      | .repo = $k | del(.full))'
+  _migrate_json resumes.json 'with_entries(.key |= normalize_key)'
+  _migrate_json snapshot.json 'with_entries(.key |= normalize_key)'
+  _migrate_json orphans.json 'map(normalize_key) | unique'
+  unset -f _migrate_json
+
+  # Alert markers for a repo or ticket: <kind>:<owner>__<repo>[#n]. An old
+  # one has no dot before its first "__" (a login has none, a host has).
+  if [[ -d "$STATE_DIR/alerted" ]]; then
+    for f in "$STATE_DIR/alerted"/*; do
+      [[ -f "$f" ]] || continue
+      name=$(basename "$f"); kind=${name%%:*}; rest=${name#*:}
+      case "$kind" in failed|held|orphan|needs_setup) ;; *) continue ;; esac
+      [[ "$rest" == *__* && "${rest%%__*}" != *.* ]] || continue
+      target="$STATE_DIR/alerted/$kind:github.com__$rest"
+      if [[ -e "$target" ]]; then rm -f "$f"; else mv "$f" "$target"; fi
+    done
+  fi
+  return 0
+}
+
 # alert <key> <title> <message> [url]: one Pushover alert per key, until the
 # key's marker is removed (forget_run_alerts on a new run, --cleanup on a
 # closed ticket). GitHub does not notify you about your own account's
@@ -97,7 +225,7 @@ alert() {
   : >"$file"
 }
 
-# forget_run_alerts <owner/repo#n>: drop the ticket's failed: and held:
+# forget_run_alerts <repo key#n>: drop the ticket's failed: and held:
 # markers so a new run (a relabel to agent:ready, a launch) can alert once
 # more. Markers for other keys are kept.
 forget_run_alerts() {
@@ -128,20 +256,21 @@ agents_json() {
   echo "$AGENTS_JSON"
 }
 
-# ticket_session <owner/repo> <issue>: the background session for a ticket,
+# ticket_session <repo key> <issue>: the background session for a ticket,
 # as one JSON object, or nothing. Its name is ship-<n> or ship-<n>-… AND its
-# cwd is the repo's clone or inside it: issue numbers repeat across repos.
+# cwd is the repo's clone (clone_dir) or inside it: issue numbers repeat
+# across repos.
 # The one recorded in resumes.json wins, then the one in launches.json, else
 # the newest startedAt.
 ticket_session() {
-  local full=$1 issue=$2 clone preferred
-  clone="$REPOS_DIR/${full#*/}"
+  local key=$1 issue=$2 clone preferred
+  clone=$(clone_dir "$key")
   preferred=""
   if [[ -f "$STATE_DIR/resumes.json" ]]; then
-    preferred=$(jq -r --arg k "$full#$issue" '.[$k].session_id // empty' "$STATE_DIR/resumes.json")
+    preferred=$(jq -r --arg k "$key#$issue" '.[$k].session_id // empty' "$STATE_DIR/resumes.json")
   fi
-  [[ -z "$preferred" ]] && preferred=$(launches_json | jq -r --arg full "$full" --argjson issue "$issue" \
-    '[.[] | select(.full == $full and .issue == $issue)] | last | .session_id // empty')
+  [[ -z "$preferred" ]] && preferred=$(launches_json | jq -r --arg key "$key" --argjson issue "$issue" \
+    '[.[] | select(.repo == $key and .issue == $issue)] | last | .session_id // empty')
   # The recorded id matches whatever its name: a resumed copy is listed under
   # its prompt ("continue") once it stops.
   agents_json | jq -c --arg n "$issue" --arg c "$clone" --arg pref "$preferred" '
@@ -184,7 +313,7 @@ session_is_live() {
   [[ -n "$(find "$path" -mmin "-$STALE_MINUTES" 2>/dev/null)" ]]
 }
 
-# live_session <owner/repo> <issue>: prints the id of the ticket's live
+# live_session <repo key> <issue>: prints the id of the ticket's live
 # session, or nothing.
 live_session() {
   local s
