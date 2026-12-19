@@ -63,10 +63,10 @@ write_atomic() {
   mv -f "$tmp" "$path"
 }
 
-# OWNER from config, else the logged-in gh user. Cached for the process.
+# OWNER from config, else the logged-in GitHub user. Cached for the process.
 owner() {
   if [[ -z "${OWNER:-}" ]]; then
-    OWNER=$(gh api user -q .login)
+    OWNER=$(forge_current_user github.com)
   fi
   echo "$OWNER"
 }
@@ -133,6 +133,109 @@ ticket_url() {
       *) echo "https://$key/-/issues/$n" ;;
     esac
   fi
+}
+
+# ------------------------------------------------------------------ forge
+#
+# Every call to a forge goes through a dispatcher, forge_<op> <key> ...,
+# which picks the backend from the key's host: github.com runs gh_<op>. Only
+# the GitHub backend exists so far; any other host fails with a clear error.
+# A key here is a repo key (<host>/<full-path>), or for the user and the
+# cross-repo search an owner key (<host>/<owner>). Every backend prints the
+# JSON its caller reads, in gh's shape.
+
+# forge_backend <key>: the backend prefix for the key's host, or an error
+# on stderr and exit 2.
+forge_backend() {
+  local host
+  host=$(repo_host "$1")
+  case "$host" in
+    github.com) echo gh ;;
+    *)
+      log "error: $host ($1): only GitHub is supported so far; GitLab support is not built yet"
+      return 2
+      ;;
+  esac
+}
+
+# _forge <op> <key> [args...]: run <backend>_<op> <key> [args...].
+_forge() {
+  local op=$1 backend
+  backend=$(forge_backend "$2") || return 2
+  "${backend}_$op" "${@:2}"
+}
+
+forge_current_user()   { _forge current_user "$@"; }
+forge_search_issues()  { _forge search_issues "$@"; }
+forge_issue_view()     { _forge issue_view "$@"; }
+forge_issue_list()     { _forge issue_list "$@"; }
+forge_issue_edit_labels() { _forge issue_edit_labels "$@"; }
+forge_issue_comment()  { _forge issue_comment "$@"; }
+forge_pr_list()        { _forge pr_list "$@"; }
+forge_pr_view()        { _forge pr_view "$@"; }
+forge_label_list()     { _forge label_list "$@"; }
+forge_label_create()   { _forge label_create "$@"; }
+forge_clone()          { _forge clone "$@"; }
+
+# --- GitHub backend. The key's path is what gh's --repo takes.
+
+# gh_current_user <host>: the logged-in login.
+gh_current_user() { gh api user -q .login; }
+
+# gh_search_issues <owner key> <label> <json fields>: open issues on <label>
+# across the owner's private, unarchived repos. gh search ANDs repeated
+# --label flags, so one label per call.
+gh_search_issues() {
+  gh search issues --owner "$(repo_path "$1")" --label "$2" --state open \
+    --visibility private --archived=false --json "$3" --limit 200
+}
+
+# gh_issue_view <key> <n> <json fields> [jq filter]
+gh_issue_view() {
+  gh issue view "$2" --repo "$(repo_path "$1")" --json "$3" ${4:+-q "$4"}
+}
+
+# gh_issue_list <key> <search> <json fields>: open issues matching <search>.
+gh_issue_list() {
+  gh issue list --repo "$(repo_path "$1")" --state open --search "$2" --json "$3" --limit 50
+}
+
+# gh_issue_edit_labels <key> <n> <add> [remove...]: add one label, remove the rest.
+gh_issue_edit_labels() {
+  local key=$1 n=$2 add=$3 label args=()
+  shift 3
+  for label in "$@"; do args+=(--remove-label "$label"); done
+  gh issue edit "$n" --repo "$(repo_path "$key")" --add-label "$add" "${args[@]}" >/dev/null
+}
+
+# gh_issue_comment <key> <n> <body>
+gh_issue_comment() {
+  gh issue comment "$2" --repo "$(repo_path "$1")" --body "$3" >/dev/null
+}
+
+# gh_pr_list <key>: open PRs, with the fields record.mjs reads.
+gh_pr_list() {
+  gh pr list --repo "$(repo_path "$1")" --state open --json number,title,body,url,headRefName --limit 50
+}
+
+# gh_pr_view <key> <n> <json fields> [jq filter]
+gh_pr_view() {
+  gh pr view "$2" --repo "$(repo_path "$1")" --json "$3" ${4:+-q "$4"}
+}
+
+# gh_label_list <key>: label names, one per line.
+gh_label_list() {
+  gh label list --repo "$(repo_path "$1")" --limit 200 --json name -q '.[].name'
+}
+
+# gh_label_create <key> <label>
+gh_label_create() {
+  gh label create "$2" --repo "$(repo_path "$1")" >/dev/null
+}
+
+# gh_clone <key> <dir>
+gh_clone() {
+  gh repo clone "$(repo_path "$1")" "$2" -- -q
 }
 
 # migrate_state <owner>: rewrite state written before keys had hosts.

@@ -125,3 +125,55 @@ echo "migrate_state: ok"
   eq "$(ls -A "$STATE_DIR")" "" "empty state stays empty"
 )
 echo "migrate_state edge cases: ok"
+
+# ------------------------------------------------------------- forge dispatch
+# A fake gh on PATH prints its arguments joined by "|" and logs them to
+# $tmp/calls, so each test sees the exact call the GitHub backend makes,
+# even one whose output the backend discards.
+(
+  tmp=$(scratch); trap 'rm -rf "$tmp"' EXIT
+  export HOME=$tmp CALLS=$tmp/calls
+  mkdir -p "$tmp/bin"
+  cat >"$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+line=$(IFS='|'; echo "$*")
+echo "$line" >>"$CALLS"
+echo "$line"
+GH
+  chmod +x "$tmp/bin/gh"
+  source "$tmp/factory/lib.sh"
+  PATH="$tmp/bin:$PATH"
+
+  eq "$(forge_backend github.com/owner/app)" gh "backend for github.com"
+  eq "$(forge_issue_view github.com/owner/app 5 state,labels)" \
+    'issue|view|5|--repo|owner/app|--json|state,labels' "issue_view"
+  eq "$(forge_issue_view github.com/owner/app 5 comments '.comments[-1].body // ""')" \
+    'issue|view|5|--repo|owner/app|--json|comments|-q|.comments[-1].body // ""' "issue_view with a jq filter"
+  eq "$(forge_search_issues github.com/owner agent:ready number,url)" \
+    'search|issues|--owner|owner|--label|agent:ready|--state|open|--visibility|private|--archived=false|--json|number,url|--limit|200' "search_issues"
+  eq "$(forge_pr_view github.com/owner/app 7 comments)" 'pr|view|7|--repo|owner/app|--json|comments' "pr_view"
+
+  # Edits and comments print nothing, as the inline gh calls did.
+  : >"$CALLS"
+  eq "$(forge_issue_edit_labels github.com/owner/app 5 agent:failed agent:working agent:review)" "" "issue_edit_labels is quiet"
+  eq "$(cat "$CALLS")" 'issue|edit|5|--repo|owner/app|--add-label|agent:failed|--remove-label|agent:working|--remove-label|agent:review' "issue_edit_labels"
+  : >"$CALLS"
+  forge_issue_edit_labels github.com/owner/app 5 agent:failed
+  eq "$(cat "$CALLS")" 'issue|edit|5|--repo|owner/app|--add-label|agent:failed' "issue_edit_labels, nothing to remove"
+  : >"$CALLS"
+  eq "$(forge_issue_comment github.com/owner/app 5 'two
+lines')" "" "issue_comment is quiet"
+  eq "$(cat "$CALLS")" 'issue|comment|5|--repo|owner/app|--body|two
+lines' "issue_comment"
+
+  # Any host but github.com fails clearly, with exit 2, and never reaches gh.
+  : >"$CALLS"
+  for op in forge_issue_view forge_search_issues forge_issue_edit_labels forge_issue_comment forge_pr_list forge_clone; do
+    if out=$($op gitlab.example.com/group/sub/project 5 x 2>&1); then fail "$op on gitlab: expected an error"; fi
+    [[ "$out" == *"gitlab.example.com"*"only GitHub is supported so far"* ]] || fail "$op on gitlab: unclear error '$out'"
+  done
+  eq "$(cat "$CALLS")" "" "gh is never called for another host"
+  set +e; forge_issue_view gitlab.example.com/g/p 5 state >/dev/null 2>&1; code=$?; set -e
+  eq "$code" 2 "exit code for an unsupported host"
+)
+echo "forge dispatch: ok"

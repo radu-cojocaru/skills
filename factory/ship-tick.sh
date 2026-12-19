@@ -42,7 +42,8 @@ LAUNCH_GRACE_SECS=600
 
 # Filled in by the steps below.
 OWNER_LOGIN=""
-READY="[]"          # gh search result, minus EXCLUDE_REPOS
+OWNER_KEY=""        # github.com/<owner>: what the cross-repo search takes
+READY="[]"          # search result, minus EXCLUDE_REPOS
 AGENTS="[]"         # claude agents --json --all
 GATE=""             # usage.jq output, once checked
 CANDIDATES="[]"     # [{repo, issue, title, url, model, clone}], repo = the repo key
@@ -138,7 +139,7 @@ event() {
   append_event "$json"
 }
 
-# with_keys: stdin, a gh search result; each issue gains repo_key
+# with_keys: stdin, a search result; each issue gains repo_key
 # (github.com/<owner>/<repo>) and key (<repo_key>#<n>).
 with_keys() {
   jq -c 'map(. + {repo_key: "github.com/\(.repository.nameWithOwner)"} | . + {key: "\(.repo_key)#\(.number)"})'
@@ -183,8 +184,7 @@ record_step() {
   local label found
   issues='[]'
   for label in agent:working agent:review agent:done agent:failed; do
-    found=$(gh search issues --owner "$OWNER_LOGIN" --visibility private --archived=false --state open \
-              --label "$label" --json repository,number,title,labels,url --limit 200)
+    found=$(forge_search_issues "$OWNER_KEY" "$label" repository,number,title,labels,url)
     issues=$(jq -c --argjson f "$(with_keys <<<"$found")" '. + $f | unique_by(.key)' <<<"$issues")
   done
   IN_FLIGHT_COUNT=$(jq 'length' <<<"$issues")
@@ -194,7 +194,7 @@ record_step() {
   prs='{}'
   repos=$(jq -r '[.[].repo_key] | unique | .[]' <<<"$issues")
   for full in $repos; do
-    pr_json=$(gh pr list --repo "$(repo_path "$full")" --state open --json number,title,body,url,headRefName --limit 50)
+    pr_json=$(forge_pr_list "$full")
     prs=$(jq -c --arg r "$full" --argjson p "$pr_json" '. + {($r): $p}' <<<"$prs")
   done
 
@@ -205,14 +205,14 @@ record_step() {
       '($cur | map(.key)) as $seen
        | keys[] | select(. as $k | $seen | index($k) | not)' <<<"$snapshot"); do
     full=${key%#*}; n=${key#*#}
-    look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state,stateReason,labels,closedByPullRequestsReferences 2>/dev/null || echo '')
+    look=$(forge_issue_view "$full" "$n" state,stateReason,labels,closedByPullRequestsReferences 2>/dev/null || echo '')
     [[ -n "$look" ]] && lookups=$(jq -c --arg k "$key" --argjson v "$look" '. + {($k): $v}' <<<"$lookups")
   done
   for key in $(jq -r --argjson snap "$snapshot" \
       '.[] | select(.labels | map(.name) | index("agent:failed"))
        | .key | select(($snap[.].failed // false) | not)' <<<"$issues"); do
     full=${key%#*}; n=${key#*#}
-    look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json comments -q '.comments[-1].body // ""' 2>/dev/null || echo '')
+    look=$(forge_issue_view "$full" "$n" comments '.comments[-1].body // ""' 2>/dev/null || echo '')
     lookups=$(jq -c --arg k "$key" --arg v "$look" '.[$k] = ((.[$k] // {}) + {last_comment: $v})' <<<"$lookups")
   done
 
@@ -244,9 +244,9 @@ record_step() {
         })' "$(jq -c --arg r "$full" '.[$r] // []' <<<"$prs")" "$n")
     fi
     [[ -z "$pr" ]] && continue
-    look=$(gh pr view "$pr" --repo "$(repo_path "$full")" --json comments \
-             -q '[.comments[].body | select(test("gate"; "i"))] | last // ""' 2>/dev/null || echo '')
-    [[ -z "$look" ]] && look=$(gh pr view "$pr" --repo "$(repo_path "$full")" --json comments -q '.comments[-1].body // ""' 2>/dev/null || echo '')
+    look=$(forge_pr_view "$full" "$pr" comments \
+             '[.comments[].body | select(test("gate"; "i"))] | last // ""' 2>/dev/null || echo '')
+    [[ -z "$look" ]] && look=$(forge_pr_view "$full" "$pr" comments '.comments[-1].body // ""' 2>/dev/null || echo '')
     lookups=$(jq -c --arg k "$key" --arg v "$look" '.[$k] = ((.[$k] // {}) + {held_reason: $v})' <<<"$lookups")
   done
 
@@ -287,9 +287,7 @@ record_step() {
 
 find_work() {
   local raw excluded
-  raw=$(gh search issues --owner "$OWNER_LOGIN" --label agent:ready --state open \
-          --visibility private --archived=false \
-          --json repository,number,title,labels,createdAt,url --limit 200)
+  raw=$(forge_search_issues "$OWNER_KEY" agent:ready repository,number,title,labels,createdAt,url)
   excluded=$(printf '%s\n' $EXCLUDE_REPOS | jq -R . | jq -sc .)
   READY=$(jq -c --argjson ex "$excluded" '[.[] | select(.repository.name as $r | $ex | index($r) | not)]' <<<"$raw" | with_keys)
 }
@@ -313,9 +311,8 @@ launched_already() {
 # agent:done. Asked of the repo directly: search results trail label changes.
 in_flight() {
   local full=$1 hits
-  hits=$(gh issue list --repo "$(repo_path "$full")" --state open \
-           --search 'label:"agent:working","agent:review","agent:done"' \
-           --json number --limit 50 | jq -r '.[].number' | tr '\n' ' ')
+  hits=$(forge_issue_list "$full" 'label:"agent:working","agent:review","agent:done"' number \
+           | jq -r '.[].number' | tr '\n' ' ')
   IN_FLIGHT_TICKETS=$hits
   [[ -n "$hits" ]]
 }
@@ -332,7 +329,7 @@ model_for_labels() {
 # The ticket is still open, still agent:ready, and not a draft.
 still_ready() {
   local full=$1 issue=$2
-  gh issue view "$issue" --repo "$(repo_path "$full")" --json state,labels \
+  forge_issue_view "$full" "$issue" state,labels \
     | jq -e '.state == "OPEN"
              and ((.labels | map(.name) | index("agent:ready")) != null)
              and ((.labels | map(.name) | index("draft")) == null)' >/dev/null
@@ -429,7 +426,7 @@ end_closed_run() {
     | jq -rs --arg r "$full" --argjson n "$n" "$JQ_NORMALIZE_KEY"'
         [.[] | select(((.repo // "") | normalize_key) == $r and .issue == $n)] | last | .type // ""')
   case "$last" in merged|closed|held|failed) return 0 ;; esac
-  look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state,stateReason,title,url,closedByPullRequestsReferences 2>/dev/null) || return 0
+  look=$(forge_issue_view "$full" "$n" state,stateReason,title,url,closedByPullRequestsReferences 2>/dev/null) || return 0
   json=$(jq -c --arg ts "$TICK_TS" --arg r "$full" --argjson n "$n" '
     (.closedByPullRequestsReferences // [] | map(select(.merged != false)) | first) as $pr
     | {ts: $ts, repo: $r, issue: $n, title, url}
@@ -455,7 +452,7 @@ stale_step() {
   while IFS= read -r l; do
     [[ -z "$l" ]] && continue
     key=$(jq -r '"\(.repo)#\(.issue)"' <<<"$l"); full=${key%#*}; n=${key#*#}
-    look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state,labels 2>/dev/null || echo '{"state":"OPEN","labels":[]}')
+    look=$(forge_issue_view "$full" "$n" state,labels 2>/dev/null || echo '{"state":"OPEN","labels":[]}')
     launches_in=$(jq -c --argjson l "$l" --arg k "$key" --argjson look "$look" --argjson sessions "$SESSIONS" \
       '. + [$l + {key: $k, live: ($sessions[$k].live // false), ticket_state: $look.state, ticket_labels: ($look.labels | map(.name))}]' <<<"$launches_in")
   done < <(open_launches | jq -c '.[]')
@@ -490,14 +487,14 @@ stale_step() {
         ;;
       fail)
         local labels_off
-        labels_off=$(jq -r '.labels | map("--remove-label", .) | .[]' <<<"$a")
+        labels_off=$(jq -r '.labels[]' <<<"$a")
         # shellcheck disable=SC2086
-        gh issue edit "$n" --repo "$(repo_path "$full")" --add-label agent:failed $labels_off >/dev/null
-        gh issue comment "$n" --repo "$(repo_path "$full")" --body "$reason; last lines:
+        forge_issue_edit_labels "$full" "$n" agent:failed $labels_off
+        forge_issue_comment "$full" "$n" "$reason; last lines:
 
 \`\`\`
 $(logs_tail "$s")
-\`\`\`" >/dev/null
+\`\`\`"
         log "$key: marked agent:failed (stale after a resume)"
         resumes=$(jq -c --arg k "$key" 'del(.[$k])' <<<"$resumes")
         close_launch "$key" "stale after a resume"
@@ -514,12 +511,12 @@ $(logs_tail "$s")
         local sid name
         sid=$(jq -r .session_id <<<"$a"); name=$(jq -r .name <<<"$a")
         s=$(agents_json | jq -c --arg id "$sid" '[.[] | select(.id == $id)] | first // empty')
-        gh issue edit "$n" --repo "$(repo_path "$full")" --add-label agent:failed --remove-label agent:ready >/dev/null
-        gh issue comment "$n" --repo "$(repo_path "$full")" --body "$reason (run \`$name\`, session \`$sid\`); last lines:
+        forge_issue_edit_labels "$full" "$n" agent:failed agent:ready
+        forge_issue_comment "$full" "$n" "$reason (run \`$name\`, session \`$sid\`); last lines:
 
 \`\`\`
 $([[ -n "$s" ]] && logs_tail "$s" || echo "(session $sid not found)")
-\`\`\`" >/dev/null
+\`\`\`"
         log "$key: marked agent:failed (launch declined)"
         close_launch "$key" "declined"
         ;;
@@ -829,7 +826,7 @@ cleanup_step() {
             fi; } | sort -u)
   for key in $keys; do
     full=${key%#*}; n=${key#*#}
-    state=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state -q .state 2>/dev/null || echo "")
+    state=$(forge_issue_view "$full" "$n" state .state 2>/dev/null || echo "")
     [[ "$state" == "CLOSED" ]] && closed=$(jq -c --arg k "$key" '. + [$k]' <<<"$closed")
   done
   local drop
@@ -859,6 +856,7 @@ main() {
   fi
   take_lock
   OWNER_LOGIN=$(owner)
+  OWNER_KEY="github.com/$OWNER_LOGIN"
   migrate_step
   load_agents
   record_step
@@ -912,5 +910,5 @@ main() {
 }
 
 # Not `main || …`: that turns off errexit and the ERR trap for the whole tick,
-# so a failed gh call runs on with empty JSON instead of stopping it.
+# so a failed forge call runs on with empty JSON instead of stopping it.
 main
