@@ -4,11 +4,14 @@
 // object on stdin, prints {snapshot, events} on stdout. The tick does the
 // I/O around it. See record.test.mjs for the cases.
 //
+// Repos are keyed <host>/<full-path> (github.com/<owner>/<repo>), tickets
+// <repo key>#<n>. A key from before hosts, <owner>/<repo>, reads as GitHub's.
+//
 // Input: {now, snapshot, issues, prs, lookups, launches, live}
-//   snapshot  previous state/snapshot.json: "<owner/repo>#<n>" -> entry
+//   snapshot  previous state/snapshot.json: "<repo key>#<n>" -> entry
 //   issues    open issues on agent:working/review/done/failed
-//             [{repository: {nameWithOwner}, number, title, labels: [{name}], url}]
-//   prs       open PRs per repo: {"<owner/repo>": [{number, title, body, url, headRefName}]}
+//             [{repo_key?, repository: {nameWithOwner}, number, title, labels: [{name}], url}]
+//   prs       open PRs per repo: {"<repo key>": [{number, title, body, url, headRefName}]}
 //   lookups   for snapshot keys missing from issues:
 //             {key: {state, stateReason, labels, closedByPullRequestsReferences, last_comment?, held_reason?}}
 //             last_comment / held_reason may also be given for keys in issues.
@@ -19,8 +22,23 @@ import { readFileSync } from "node:fs";
 
 const IN_FLIGHT = ["agent:working", "agent:review", "agent:done", "agent:failed"];
 
+/** A repo or ticket key with its host: an old "<owner>/<repo>[#n]" (two
+ *  segments, no dot in the first) becomes "github.com/<owner>/<repo>[#n]";
+ *  anything else is returned as it is. lib.sh's normalize_key is the same rule. */
+export function repoKey(key) {
+  if (typeof key !== "string") return key;
+  const parts = key.split("/");
+  return parts.length === 2 && !parts[0].includes(".") ? `github.com/${key}` : key;
+}
+
 export function keyOf(repo, number) {
-  return `${repo}#${number}`;
+  return `${repoKey(repo)}#${number}`;
+}
+
+/** "<repo key>#<n>" -> [repo key, n]. Split at the last "#". */
+function splitKey(key) {
+  const at = key.lastIndexOf("#");
+  return [key.slice(0, at), key.slice(at + 1)];
 }
 
 function labelNames(labels) {
@@ -55,15 +73,16 @@ function prRef(pr) {
 
 export function record(input) {
   const now = input.now;
-  const prev = input.snapshot ?? {};
+  const prev = Object.fromEntries(Object.entries(input.snapshot ?? {}).map(([k, v]) => [repoKey(k), v]));
   const live = new Set(input.live ?? []);
   const launches = input.launches ?? [];
-  const lookups = input.lookups ?? {};
+  const lookups = Object.fromEntries(Object.entries(input.lookups ?? {}).map(([k, v]) => [repoKey(k), v]));
+  const prs = Object.fromEntries(Object.entries(input.prs ?? {}).map(([k, v]) => [repoKey(k), v]));
   const next = {};
   const events = [];
 
   const base = (key, entry) => {
-    const [repo, issue] = key.split("#");
+    const [repo, issue] = splitKey(key);
     const ev = { ts: now, repo, issue: Number(issue), title: entry.title, url: entry.url };
     if (entry.pr) ev.pr = entry.pr;
     return ev;
@@ -71,21 +90,21 @@ export function record(input) {
   const emit = (type, key, entry, extra = {}) => events.push({ ...base(key, entry), type, ...extra });
 
   const launchFor = (key) => {
-    const [repo, issue] = key.split("#");
-    const hits = launches.filter((l) => (l.full ?? l.repo) === repo && Number(l.issue) === Number(issue));
+    const [repo, issue] = splitKey(key);
+    const hits = launches.filter((l) => repoKey(l.full ?? l.repo) === repo && Number(l.issue) === Number(issue));
     return hits.length ? hits[hits.length - 1] : null;
   };
 
   const seen = new Set();
   for (const issue of input.issues ?? []) {
-    const repo = issue.repository?.nameWithOwner ?? issue.repository;
+    const repo = repoKey(issue.repo_key ?? issue.repository?.nameWithOwner ?? issue.repository);
     const key = keyOf(repo, issue.number);
     seen.add(key);
     const labels = labelNames(issue.labels);
     const has = (l) => labels.includes(l);
     const old = prev[key];
     const look = lookups[key] ?? {};
-    const pr = old?.pr ?? prRef(prFor(input.prs?.[repo], issue.number));
+    const pr = old?.pr ?? prRef(prFor(prs[repo], issue.number));
     const entry = { labels, title: issue.title, url: issue.url };
     if (pr) entry.pr = pr;
 

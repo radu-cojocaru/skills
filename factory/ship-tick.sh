@@ -25,11 +25,18 @@ for arg in "$@"; do
 done
 
 mkdir -p "$STATE_DIR"
-LAUNCHES="$STATE_DIR/launches.json"
-LAST_TICK="$STATE_DIR/last-tick.json"
-GATE_FILE="$STATE_DIR/gate.json"
-GATE_CLOSED_UNTIL="$STATE_DIR/gate-closed-until"
-TICK_ERROR="$STATE_DIR/tick-error"   # the TICK_TS of the last tick that failed
+# Set again by migrate_step when --dry-run moves STATE_DIR to a scratch copy.
+state_paths() {
+  LAUNCHES="$STATE_DIR/launches.json"
+  LAST_TICK="$STATE_DIR/last-tick.json"
+  GATE_FILE="$STATE_DIR/gate.json"
+  GATE_CLOSED_UNTIL="$STATE_DIR/gate-closed-until"
+  TICK_ERROR="$STATE_DIR/tick-error"   # the TICK_TS of the last tick that failed
+  SNAPSHOT="$STATE_DIR/snapshot.json"
+  RESUMES="$STATE_DIR/resumes.json"
+  ORPHANS="$STATE_DIR/orphans.json"
+}
+state_paths
 TICK_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 LAUNCH_GRACE_SECS=600
 
@@ -38,7 +45,7 @@ OWNER_LOGIN=""
 READY="[]"          # gh search result, minus EXCLUDE_REPOS
 AGENTS="[]"         # claude agents --json --all
 GATE=""             # usage.jq output, once checked
-CANDIDATES="[]"     # [{repo, full, issue, title, model, clone}]
+CANDIDATES="[]"     # [{repo, issue, title, url, model, clone}], repo = the repo key
 LAUNCHED=0
 FAILED_REPOS=0
 
@@ -131,9 +138,37 @@ event() {
   append_event "$json"
 }
 
+# with_keys: stdin, a gh search result; each issue gains repo_key
+# (github.com/<owner>/<repo>) and key (<repo_key>#<n>).
+with_keys() {
+  jq -c 'map(. + {repo_key: "github.com/\(.repository.nameWithOwner)"} | . + {key: "\(.repo_key)#\(.number)"})'
+}
+
+# issue_url <repo key> <n>: the url gh gave for an in-flight issue, else built.
+issue_url() {
+  local url
+  url=$(jq -r --arg k "$1#$2" '[.[] | select(.key == $k) | .url] | first // empty' <<<"$ISSUES")
+  [[ -n "$url" ]] && echo "$url" || ticket_url "$1" issue "$2"
+}
+
+# Old state (keys without a host) becomes new state before anything reads it.
+# A --dry-run promises to write nothing, so it migrates a scratch copy of the
+# state and reads that instead.
+migrate_step() {
+  if $DRY_RUN; then
+    local scratch
+    scratch=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$scratch'" EXIT
+    cp -a "$STATE_DIR/." "$scratch/"
+    STATE_DIR=$scratch
+    state_paths
+  fi
+  migrate_state "$OWNER_LOGIN"
+}
+
 # ----------------------------------------------------------------- record
 
-SNAPSHOT="$STATE_DIR/snapshot.json"
 RECORD_EVENTS=0
 IN_FLIGHT_COUNT=0
 ISSUES="[]"
@@ -150,17 +185,16 @@ record_step() {
   for label in agent:working agent:review agent:done agent:failed; do
     found=$(gh search issues --owner "$OWNER_LOGIN" --visibility private --archived=false --state open \
               --label "$label" --json repository,number,title,labels,url --limit 200)
-    issues=$(jq -c --argjson f "$found" \
-      '. + $f | unique_by("\(.repository.nameWithOwner)#\(.number)")' <<<"$issues")
+    issues=$(jq -c --argjson f "$(with_keys <<<"$found")" '. + $f | unique_by(.key)' <<<"$issues")
   done
   IN_FLIGHT_COUNT=$(jq 'length' <<<"$issues")
 
   # Open PRs per repo that has an in-flight ticket, asked of the repo
   # directly: search has no headRefName and trails changes.
   prs='{}'
-  repos=$(jq -r '[.[].repository.nameWithOwner] | unique | .[]' <<<"$issues")
+  repos=$(jq -r '[.[].repo_key] | unique | .[]' <<<"$issues")
   for full in $repos; do
-    pr_json=$(gh pr list --repo "$full" --state open --json number,title,body,url,headRefName --limit 50)
+    pr_json=$(gh pr list --repo "$(repo_path "$full")" --state open --json number,title,body,url,headRefName --limit 50)
     prs=$(jq -c --arg r "$full" --argjson p "$pr_json" '. + {($r): $p}' <<<"$prs")
   done
 
@@ -168,17 +202,17 @@ record_step() {
   # comment; held candidates' PR comment.
   lookups='{}'
   for key in $(jq -r --argjson cur "$issues" \
-      '($cur | map("\(.repository.nameWithOwner)#\(.number)")) as $seen
+      '($cur | map(.key)) as $seen
        | keys[] | select(. as $k | $seen | index($k) | not)' <<<"$snapshot"); do
     full=${key%#*}; n=${key#*#}
-    look=$(gh issue view "$n" --repo "$full" --json state,stateReason,labels,closedByPullRequestsReferences 2>/dev/null || echo '')
+    look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state,stateReason,labels,closedByPullRequestsReferences 2>/dev/null || echo '')
     [[ -n "$look" ]] && lookups=$(jq -c --arg k "$key" --argjson v "$look" '. + {($k): $v}' <<<"$lookups")
   done
   for key in $(jq -r --argjson snap "$snapshot" \
       '.[] | select(.labels | map(.name) | index("agent:failed"))
-       | "\(.repository.nameWithOwner)#\(.number)" | select(($snap[.].failed // false) | not)' <<<"$issues"); do
+       | .key | select(($snap[.].failed // false) | not)' <<<"$issues"); do
     full=${key%#*}; n=${key#*#}
-    look=$(gh issue view "$n" --repo "$full" --json comments -q '.comments[-1].body // ""' 2>/dev/null || echo '')
+    look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json comments -q '.comments[-1].body // ""' 2>/dev/null || echo '')
     lookups=$(jq -c --arg k "$key" --arg v "$look" '.[$k] = ((.[$k] // {}) + {last_comment: $v})' <<<"$lookups")
   done
 
@@ -186,7 +220,7 @@ record_step() {
   # SESSIONS = {key: {session, live}}; live = the keys with a live session.
   local s is_live
   SESSIONS='{}'
-  for key in $(jq -r '.[] | "\(.repository.nameWithOwner)#\(.number)"' <<<"$issues"; open_launches | jq -r '.[] | "\(.full)#\(.issue)"'); do
+  for key in $(jq -r '.[].key' <<<"$issues"; open_launches | jq -r '.[] | "\(.repo)#\(.issue)"'); do
     full=${key%#*}; n=${key#*#}
     s=$(ticket_session "$full" "$n")
     is_live=false
@@ -197,7 +231,7 @@ record_step() {
   ISSUES=$issues
   for key in $(jq -r --argjson snap "$snapshot" --argjson live "$live" \
       '.[] | select(.labels | map(.name) | index("agent:done"))
-       | "\(.repository.nameWithOwner)#\(.number)"
+       | .key
        | select((($snap[.].held // false) | not) and (($live | index(.)) == null))' <<<"$issues"); do
     full=${key%#*}; n=${key#*#}
     pr=$(jq -r --arg r "$full" --argjson n "$n" --argjson snap "$snapshot" --arg k "$key" \
@@ -210,9 +244,9 @@ record_step() {
         })' "$(jq -c --arg r "$full" '.[$r] // []' <<<"$prs")" "$n")
     fi
     [[ -z "$pr" ]] && continue
-    look=$(gh pr view "$pr" --repo "$full" --json comments \
+    look=$(gh pr view "$pr" --repo "$(repo_path "$full")" --json comments \
              -q '[.comments[].body | select(test("gate"; "i"))] | last // ""' 2>/dev/null || echo '')
-    [[ -z "$look" ]] && look=$(gh pr view "$pr" --repo "$full" --json comments -q '.comments[-1].body // ""' 2>/dev/null || echo '')
+    [[ -z "$look" ]] && look=$(gh pr view "$pr" --repo "$(repo_path "$full")" --json comments -q '.comments[-1].body // ""' 2>/dev/null || echo '')
     lookups=$(jq -c --arg k "$key" --arg v "$look" '.[$k] = ((.[$k] // {}) + {held_reason: $v})' <<<"$lookups")
   done
 
@@ -255,12 +289,12 @@ find_work() {
   local raw excluded
   raw=$(gh search issues --owner "$OWNER_LOGIN" --label agent:ready --state open \
           --visibility private --archived=false \
-          --json repository,number,title,labels,createdAt --limit 200)
+          --json repository,number,title,labels,createdAt,url --limit 200)
   excluded=$(printf '%s\n' $EXCLUDE_REPOS | jq -R . | jq -sc .)
-  READY=$(jq -c --argjson ex "$excluded" '[.[] | select(.repository.name as $r | $ex | index($r) | not)]' <<<"$raw")
+  READY=$(jq -c --argjson ex "$excluded" '[.[] | select(.repository.name as $r | $ex | index($r) | not)]' <<<"$raw" | with_keys)
 }
 
-# True when launches.json has a launch in <repo> whose session is still
+# True when launches.json has a launch in <repo key> whose session is still
 # working or blocked, or that started under LAUNCH_GRACE_SECS ago.
 launched_already() {
   local repo=$1 now
@@ -279,7 +313,7 @@ launched_already() {
 # agent:done. Asked of the repo directly: search results trail label changes.
 in_flight() {
   local full=$1 hits
-  hits=$(gh issue list --repo "$full" --state open \
+  hits=$(gh issue list --repo "$(repo_path "$full")" --state open \
            --search 'label:"agent:working","agent:review","agent:done"' \
            --json number --limit 50 | jq -r '.[].number' | tr '\n' ' ')
   IN_FLIGHT_TICKETS=$hits
@@ -298,28 +332,27 @@ model_for_labels() {
 # The ticket is still open, still agent:ready, and not a draft.
 still_ready() {
   local full=$1 issue=$2
-  gh issue view "$issue" --repo "$full" --json state,labels \
+  gh issue view "$issue" --repo "$(repo_path "$full")" --json state,labels \
     | jq -e '.state == "OPEN"
              and ((.labels | map(.name) | index("agent:ready")) != null)
              and ((.labels | map(.name) | index("draft")) == null)' >/dev/null
 }
 
 pick_candidates() {
-  local repos repo full clone count ticket issue title model
-  repos=$(jq -r '[.[].repository.name] | unique | .[]' <<<"$READY")
-  for repo in $repos; do
-    full="$OWNER_LOGIN/$repo"
-    clone="$REPOS_DIR/$repo"
-    count=$(jq --arg r "$repo" '[.[] | select(.repository.name == $r)] | length' <<<"$READY")
+  local repos full clone count ticket issue title url model
+  repos=$(jq -r '[.[].repo_key] | unique | .[]' <<<"$READY")
+  for full in $repos; do
+    clone=$(clone_dir "$full")
+    count=$(jq --arg r "$full" '[.[] | select(.repo_key == $r)] | length' <<<"$READY")
     say "$full: $count ready"
 
-    if [[ ! -e "$STATE_DIR/setup/$repo" ]] || ! repo_is_trusted "$clone"; then
-      say "  needs setup: run factory/setup-repo.sh $full"
+    if [[ ! -f "$STATE_DIR/setup/$full" ]] || ! repo_is_trusted "$clone"; then
+      say "  needs setup: run factory/setup-repo.sh $(repo_path "$full")"
       if ! $DRY_RUN && [[ ! -e "$STATE_DIR/alerted/needs_setup:${full//\//__}" ]]; then
-        event needs_setup "repo=$full" "reason=run factory/setup-repo.sh $full"
+        event needs_setup "repo=$full" "reason=run factory/setup-repo.sh $(repo_path "$full")"
         alert "needs_setup:$full" "Repo needs setup: $full" \
           "Ready work in $full, but setup-repo.sh has not marked it set up (or the clone at $clone is not trusted)." \
-          "https://github.com/$full/issues?q=is%3Aopen+label%3Aagent%3Aready"
+          "$(repo_url "$full")/issues?q=is%3Aopen+label%3Aagent%3Aready"
       fi
       continue
     fi
@@ -329,14 +362,16 @@ pick_candidates() {
       continue
     fi
 
-    if launched_already "$repo"; then
-      say "  launched already: $(open_launches | jq -r --arg r "$repo" '[.[] | select(.repo == $r)] | last | "#\(.issue) \(.name) at \(.launched_at)"')"
+    if launched_already "$full"; then
+      say "  launched already: $(open_launches | jq -r --arg r "$full" '[.[] | select(.repo == $r)] | last | "#\(.issue) \(.name) at \(.launched_at)"')"
       continue
     fi
 
-    ticket=$(jq -c --arg r "$repo" '[.[] | select(.repository.name == $r)] | sort_by(.createdAt) | first' <<<"$READY")
+    ticket=$(jq -c --arg r "$full" '[.[] | select(.repo_key == $r)] | sort_by(.createdAt) | first' <<<"$READY")
     issue=$(jq -r '.number' <<<"$ticket")
     title=$(jq -r '.title' <<<"$ticket")
+    url=$(jq -r '.url // empty' <<<"$ticket")
+    [[ -n "$url" ]] || url=$(ticket_url "$full" issue "$issue")
     model=$(jq -c '.labels' <<<"$ticket" | model_for_labels)
 
     if ! still_ready "$full" "$issue"; then
@@ -345,16 +380,14 @@ pick_candidates() {
     fi
 
     say "  would launch #$issue ($title) on $model"
-    CANDIDATES=$(jq -c --arg repo "$repo" --arg full "$full" --argjson issue "$issue" \
-      --arg title "$title" --arg model "$model" --arg clone "$clone" \
-      '. + [{repo: $repo, full: $full, issue: $issue, title: $title, model: $model, clone: $clone}]' <<<"$CANDIDATES")
+    CANDIDATES=$(jq -c --arg repo "$full" --argjson issue "$issue" \
+      --arg title "$title" --arg url "$url" --arg model "$model" --arg clone "$clone" \
+      '. + [{repo: $repo, issue: $issue, title: $title, url: $url, model: $model, clone: $clone}]' <<<"$CANDIDATES")
   done
 }
 
 # ------------------------------------------------------- stale runs
 
-RESUMES="$STATE_DIR/resumes.json"
-ORPHANS="$STATE_DIR/orphans.json"
 STALE_ACTED=0
 
 json_file_or() { if [[ -f "$1" ]]; then cat "$1"; else echo "$2"; fi; }
@@ -380,21 +413,23 @@ logs_tail() {
 # Mark a launch record closed.
 close_launch() {
   local key=$1 reason=$2
-  launches | jq -c --arg full "${key%#*}" --argjson issue "${key#*#}" --arg ts "$TICK_TS" --arg why "$reason" \
-    'map(if .full == $full and .issue == $issue and .closed_at == null then . + {closed_at: $ts, closed_reason: $why} else . end)' \
+  launches | jq -c --arg repo "${key%#*}" --argjson issue "${key#*#}" --arg ts "$TICK_TS" --arg why "$reason" \
+    'map(if .repo == $repo and .issue == $issue and .closed_at == null then . + {closed_at: $ts, closed_reason: $why} else . end)' \
     | write_atomic "$LAUNCHES"
 }
 
-# end_closed_run <owner/repo#n>: a launched ticket closed without the record
+# end_closed_run <repo key#n>: a launched ticket closed without the record
 # step seeing it leave the in-flight search (it closed between two ticks, or
 # while no tick ran). Append the merged or closed event that ends its run on
-# the dashboard, unless the run already has an ending.
+# the dashboard, unless the run already has an ending. Events written before
+# keys had hosts name the repo <owner>/<repo>, so they are normalized here.
 end_closed_run() {
   local key=$1 full=${1%#*} n=${1#*#} last look json
   last=$(json_file_or "$STATE_DIR/events.jsonl" '' \
-    | jq -rs --arg r "$full" --argjson n "$n" '[.[] | select(.repo == $r and .issue == $n)] | last | .type // ""')
+    | jq -rs --arg r "$full" --argjson n "$n" "$JQ_NORMALIZE_KEY"'
+        [.[] | select(((.repo // "") | normalize_key) == $r and .issue == $n)] | last | .type // ""')
   case "$last" in merged|closed|held|failed) return 0 ;; esac
-  look=$(gh issue view "$n" --repo "$full" --json state,stateReason,title,url,closedByPullRequestsReferences 2>/dev/null) || return 0
+  look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state,stateReason,title,url,closedByPullRequestsReferences 2>/dev/null) || return 0
   json=$(jq -c --arg ts "$TICK_TS" --arg r "$full" --argjson n "$n" '
     (.closedByPullRequestsReferences // [] | map(select(.merged != false)) | first) as $pr
     | {ts: $ts, repo: $r, issue: $n, title, url}
@@ -412,15 +447,15 @@ stale_step() {
   orphans=$(json_file_or "$ORPHANS" '[]')
 
   tickets=$(jq -c --argjson sessions "$SESSIONS" --argjson resumes "$resumes" --argjson orphans "$orphans" '
-    [.[] | ("\(.repository.nameWithOwner)#\(.number)") as $k
+    [.[] | .key as $k
      | {key: $k, labels: (.labels | map(.name)), session: $sessions[$k].session, live: ($sessions[$k].live // false),
         resume: $resumes[$k], orphaned: (($orphans | index($k)) != null)}]' <<<"$ISSUES")
 
   launches_in='[]'
   while IFS= read -r l; do
     [[ -z "$l" ]] && continue
-    key=$(jq -r '"\(.full)#\(.issue)"' <<<"$l"); full=${key%#*}; n=${key#*#}
-    look=$(gh issue view "$n" --repo "$full" --json state,labels 2>/dev/null || echo '{"state":"OPEN","labels":[]}')
+    key=$(jq -r '"\(.repo)#\(.issue)"' <<<"$l"); full=${key%#*}; n=${key#*#}
+    look=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state,labels 2>/dev/null || echo '{"state":"OPEN","labels":[]}')
     launches_in=$(jq -c --argjson l "$l" --arg k "$key" --argjson look "$look" --argjson sessions "$SESSIONS" \
       '. + [$l + {key: $k, live: ($sessions[$k].live // false), ticket_state: $look.state, ticket_labels: ($look.labels | map(.name))}]' <<<"$launches_in")
   done < <(open_launches | jq -c '.[]')
@@ -457,8 +492,8 @@ stale_step() {
         local labels_off
         labels_off=$(jq -r '.labels | map("--remove-label", .) | .[]' <<<"$a")
         # shellcheck disable=SC2086
-        gh issue edit "$n" --repo "$full" --add-label agent:failed $labels_off >/dev/null
-        gh issue comment "$n" --repo "$full" --body "$reason; last lines:
+        gh issue edit "$n" --repo "$(repo_path "$full")" --add-label agent:failed $labels_off >/dev/null
+        gh issue comment "$n" --repo "$(repo_path "$full")" --body "$reason; last lines:
 
 \`\`\`
 $(logs_tail "$s")
@@ -469,18 +504,18 @@ $(logs_tail "$s")
         ;;
       orphan)
         orphans=$(jq -c --arg k "$key" '. + [$k] | unique' <<<"$orphans")
-        event orphan "repo=$full" "issue=$n" "reason=$reason" "url=https://github.com/$full/issues/$n" \
-          "title=$(jq -r --arg k "$key" '.[] | select("\(.repository.nameWithOwner)#\(.number)" == $k) | .title' <<<"$ISSUES")"
+        event orphan "repo=$full" "issue=$n" "reason=$reason" "url=$(issue_url "$full" "$n")" \
+          "title=$(jq -r --arg k "$key" '.[] | select(.key == $k) | .title' <<<"$ISSUES")"
         alert "orphan:$key" "In flight, no agent found: $key" \
           "$key is on agent:working or agent:review but no ship-$n session runs from its clone. The repo is blocked until it is dealt with." \
-          "https://github.com/$full/issues/$n"
+          "$(issue_url "$full" "$n")"
         ;;
       decline)
         local sid name
         sid=$(jq -r .session_id <<<"$a"); name=$(jq -r .name <<<"$a")
         s=$(agents_json | jq -c --arg id "$sid" '[.[] | select(.id == $id)] | first // empty')
-        gh issue edit "$n" --repo "$full" --add-label agent:failed --remove-label agent:ready >/dev/null
-        gh issue comment "$n" --repo "$full" --body "$reason (run \`$name\`, session \`$sid\`); last lines:
+        gh issue edit "$n" --repo "$(repo_path "$full")" --add-label agent:failed --remove-label agent:ready >/dev/null
+        gh issue comment "$n" --repo "$(repo_path "$full")" --body "$reason (run \`$name\`, session \`$sid\`); last lines:
 
 \`\`\`
 $([[ -n "$s" ]] && logs_tail "$s" || echo "(session $sid not found)")
@@ -498,7 +533,7 @@ $([[ -n "$s" ]] && logs_tail "$s" || echo "(session $sid not found)")
   $DRY_RUN && return 0
   # Forget resumes and orphans of tickets no longer in flight.
   local inflight
-  inflight=$(jq -c '[.[] | "\(.repository.nameWithOwner)#\(.number)"]' <<<"$ISSUES")
+  inflight=$(jq -c '[.[].key]' <<<"$ISSUES")
   resumes=$(jq -c --argjson k "$inflight" 'with_entries(select(.key as $x | $k | index($x)))' <<<"$resumes")
   orphans=$(jq -c --argjson k "$inflight" 'map(select(. as $x | $k | index($x)))' <<<"$orphans")
   [[ "$resumes" != "$(json_file_or "$RESUMES" '{}')" ]] && write_atomic "$RESUMES" <<<"$resumes"
@@ -513,23 +548,23 @@ do_resume() {
   name=$(jq -r '.name // empty' <<<"$s"); [[ "$name" == ship-* ]] || name="ship-$n"
   [[ "$state" == "working" ]] && { claude stop "$id" >/dev/null 2>&1 || true; }
   # --name, or the copy is listed under its prompt once it stops.
-  if ! out=$(cd "$REPOS_DIR/${full#*/}" && claude --bg --resume "$sid" --name "$name" "continue" 2>&1); then
+  if ! out=$(cd "$(clone_dir "$full")" && claude --bg --resume "$sid" --name "$name" "continue" 2>&1); then
     log "error: resume of $key ($sid) refused: ${out//$'\n'/ | }"
     event error "repo=$full" "issue=$n" "reason=resume refused: ${out:0:400}"
-    alert "error:$TICK_TS:$key" "ship-tick: resume refused" "$key: ${out:0:400}" "https://github.com/$full/issues/$n"
+    alert "error:$TICK_TS:$key" "ship-tick: resume refused" "$key: ${out:0:400}" "$(issue_url "$full" "$n")"
     return 0
   fi
   nid=$(awk -F' · ' '/^backgrounded · /{print $2; exit}' <<<"$out")
-  launch=$(launches | jq -c --arg full "$full" --argjson issue "$n" '[.[] | select(.full == $full and .issue == $issue)] | last // {}')
+  launch=$(launches | jq -c --arg repo "$full" --argjson issue "$n" '[.[] | select(.repo == $repo and .issue == $issue)] | last // {}')
   log "$key: resumed $id as ${nid:-?}"
   event resume "repo=$full" "issue=$n" "agent=$(jq -r '.name // ""' <<<"$launch")" "model=$(jq -r '.model // ""' <<<"$launch")" \
-    "url=https://github.com/$full/issues/$n" "title=$(jq -r '.title // ""' <<<"$launch")"
+    "url=$(issue_url "$full" "$n")" "title=$(jq -r '.title // ""' <<<"$launch")"
   json_file_or "$RESUMES" '{}' | jq -c --arg k "$key" --arg id "${nid:-$id}" --arg ts "$TICK_TS" '. + {($k): {session_id: $id, resumed_at: $ts}}' \
     | write_atomic "$RESUMES"
   resumes=$(cat "$RESUMES")
   if [[ -n "$nid" ]]; then
-    launches | jq -c --arg full "$full" --argjson issue "$n" --arg id "$nid" \
-      'map(if .full == $full and .issue == $issue and .closed_at == null then . + {session_id: $id} else . end)' | write_atomic "$LAUNCHES"
+    launches | jq -c --arg repo "$full" --argjson issue "$n" --arg id "$nid" \
+      'map(if .repo == $repo and .issue == $issue and .closed_at == null then . + {session_id: $id} else . end)' | write_atomic "$LAUNCHES"
   fi
 }
 
@@ -610,7 +645,7 @@ session_id_for_name() {
 }
 
 launch_one() {
-  local repo=$1 full=$2 issue=$3 title=$4 model=$5 clone=$6
+  local full=$1 issue=$2 title=$3 url=$4 model=$5 clone=$6
   local slug name out id
   slug=$(slug_for "$title")
   name="ship-${issue}${slug:+-$slug}"
@@ -619,8 +654,7 @@ launch_one() {
       --permission-mode bypassPermissions --remote-control "$name" "/ship-bg $issue" 2>&1); then
     log "error: launch of $full#$issue refused: ${out//$'\n'/ | }"
     event error "repo=$full" "issue=$issue" "reason=launch refused: ${out:0:400}"
-    alert "error:$TICK_TS:$full:$issue" "ship-tick: launch refused" "$full#$issue: ${out:0:400}" \
-      "https://github.com/$full/issues/$issue"
+    alert "error:$TICK_TS:$full:$issue" "ship-tick: launch refused" "$full#$issue: ${out:0:400}" "$url"
     FAILED_REPOS=$((FAILED_REPOS + 1))
     return 0
   fi
@@ -629,18 +663,17 @@ launch_one() {
   if [[ -z "$id" ]]; then
     log "error: launch of $full#$issue printed no session id: ${out//$'\n'/ | }"
     event error "repo=$full" "issue=$issue" "reason=launch printed no session id: ${out:0:400}"
-    alert "error:$TICK_TS:$full:$issue" "ship-tick: launch without id" "$full#$issue: ${out:0:400}" \
-      "https://github.com/$full/issues/$issue"
+    alert "error:$TICK_TS:$full:$issue" "ship-tick: launch without id" "$full#$issue: ${out:0:400}" "$url"
     FAILED_REPOS=$((FAILED_REPOS + 1))
     return 0
   fi
 
   log "launched $full#$issue as $name ($id) on $model"
   forget_run_alerts "$full#$issue"
-  event launch "repo=$full" "issue=$issue" "title=$title" "agent=$name" "model=$model" "url=https://github.com/$full/issues/$issue"
-  launches | jq -c --arg repo "$repo" --arg full "$full" --argjson issue "$issue" --arg title "$title" \
+  event launch "repo=$full" "issue=$issue" "title=$title" "agent=$name" "model=$model" "url=$url"
+  launches | jq -c --arg repo "$full" --argjson issue "$issue" --arg title "$title" \
       --arg name "$name" --arg model "$model" --arg id "$id" --arg ts "$TICK_TS" \
-      '. + [{repo: $repo, full: $full, issue: $issue, title: $title, name: $name, model: $model,
+      '. + [{repo: $repo, issue: $issue, title: $title, name: $name, model: $model,
              session_id: $id, launched_at: $ts, closed_at: null}]' \
     | write_atomic "$LAUNCHES"
   LAUNCHED=$((LAUNCHED + 1))
@@ -651,9 +684,9 @@ launch_candidates() {
   n=$(jq 'length' <<<"$CANDIDATES")
   for ((i = 0; i < n; i++)); do
     c=$(jq -c ".[$i]" <<<"$CANDIDATES")
-    local repo full issue title model clone
-    repo=$(jq -r .repo <<<"$c"); full=$(jq -r .full <<<"$c"); issue=$(jq -r .issue <<<"$c")
-    title=$(jq -r .title <<<"$c"); model=$(jq -r .model <<<"$c"); clone=$(jq -r .clone <<<"$c")
+    local full issue title url model clone
+    full=$(jq -r .repo <<<"$c"); issue=$(jq -r .issue <<<"$c")
+    title=$(jq -r .title <<<"$c"); url=$(jq -r .url <<<"$c"); model=$(jq -r .model <<<"$c"); clone=$(jq -r .clone <<<"$c")
     if model_over_weekly "$model"; then
       say "$full: #$issue skipped, weekly limit for $model is at or above $WEEKLY_MAX_PCT%"
       log "skipped $full#$issue: weekly limit for $model reached"
@@ -663,7 +696,7 @@ launch_candidates() {
       say "$full: dry run, would launch #$issue on $model"
       continue
     fi
-    launch_one "$repo" "$full" "$issue" "$title" "$model" "$clone"
+    launch_one "$full" "$issue" "$title" "$url" "$model" "$clone"
   done
 }
 
@@ -698,13 +731,14 @@ cleanup_step() {
 
   # 1. ship-cleanup.mjs in every set-up repo with nothing in flight and no
   #    live session; the worktree's copy, which updates with the factory.
+  #    A marker is the file setup/<repo key>.
   if [[ -d "$STATE_DIR/setup" ]]; then
-    for repo in "$STATE_DIR/setup"/*; do
-      [[ -e "$repo" ]] && repos+=("$(basename "$repo")")
-    done
+    while IFS= read -r repo; do
+      [[ -n "$repo" ]] && repos+=("${repo#"$STATE_DIR/setup/"}")
+    done < <(find "$STATE_DIR/setup" -type f | sort)
   fi
-  for repo in "${repos[@]}"; do
-    full="$OWNER_LOGIN/$repo"; clone="$REPOS_DIR/$repo"
+  for full in "${repos[@]}"; do
+    clone=$(clone_dir "$full")
     if [[ ! -d "$clone/.git" ]]; then
       say "cleanup: $full: no clone at $clone, skipped"
       continue
@@ -718,7 +752,7 @@ cleanup_step() {
       skipped_live=true
       continue
     fi
-    todo+=("$repo")
+    todo+=("$full")
   done
   # The daemon. Deleting a job record sticks only while the daemon is down
   # (it rewrites records it holds), and stopping it ends every background
@@ -727,8 +761,8 @@ cleanup_step() {
   # record and no agent anywhere is live, apart from the ones the dry runs
   # found dead (a closed ticket). Every repo then runs with --keep-daemon.
   local repo_out dry_outs=() removing='[]' live
-  for repo in "${todo[@]}"; do
-    repo_out=$(cd "$REPOS_DIR/$repo" && node "$script" --json --keep-daemon 2>/dev/null) || repo_out='{}'
+  for full in "${todo[@]}"; do
+    repo_out=$(cd "$(clone_dir "$full")" && node "$script" --json --keep-daemon 2>/dev/null) || repo_out='{}'
     dry_outs+=("$repo_out")
     removing=$(jq -c --argjson acc "$removing" \
       '$acc + [(.removed // [])[] | select(.kind == "job") | .item | sub("^~/.claude/jobs/"; "")]' <<<"$repo_out" 2>/dev/null || echo "$removing")
@@ -752,16 +786,16 @@ cleanup_step() {
 
   local i n=${#todo[@]} flags out
   for ((i = 0; i < n; i++)); do
-    repo=${todo[$i]}; clone="$REPOS_DIR/$repo"
+    full=${todo[$i]}; clone=$(clone_dir "$full")
     if $DRY_RUN; then
       out=${dry_outs[$i]}
     else
       out=$(cd "$clone" && node "$script" --json --apply --keep-daemon 2>&1) || {
-        log "cleanup: $OWNER_LOGIN/$repo: ship-cleanup.mjs failed: ${out//$'\n'/ | }"
+        log "cleanup: $full: ship-cleanup.mjs failed: ${out//$'\n'/ | }"
         continue
       }
     fi
-    say "cleanup: $OWNER_LOGIN/$repo: $(jq -r '
+    say "cleanup: $full: $(jq -r '
       (if .applied then "removed" else "would remove" end) as $v
       | ([.removed[] | "\($v) \(.item)"] + [.skipped[] | "kept \(.item): \(.reason)"]) | if length == 0 then "nothing to clean up" else join("; ") end' <<<"$out" 2>/dev/null || echo "$out")"
   done
@@ -783,23 +817,23 @@ cleanup_step() {
   # 3. Records of closed tickets: launches (closed or ticket closed), resumes,
   #    orphans and alert markers.
   local keys key closed='[]' state
-  keys=$( { launches | jq -r '.[] | "\(.full)#\(.issue)"'
+  keys=$( { launches | jq -r '.[] | "\(.repo)#\(.issue)"'
             json_file_or "$RESUMES" '{}' | jq -r 'keys[]'
             json_file_or "$ORPHANS" '[]' | jq -r '.[]'
             if [[ -d "$STATE_DIR/alerted" ]]; then
               # `|| true`: no ticket markers (only error:/needs_setup: ones) is not an error under pipefail.
-              find "$STATE_DIR/alerted" -type f -printf '%f\n' | sed -n 's/^[a-z_]*://p' | { grep '#' || true; } | sed 's|__|/|'
+              find "$STATE_DIR/alerted" -type f -printf '%f\n' | sed -n 's/^[a-z_]*://p' | { grep '#' || true; } | sed 's|__|/|g'
             fi; } | sort -u)
   for key in $keys; do
     full=${key%#*}; n=${key#*#}
-    state=$(gh issue view "$n" --repo "$full" --json state -q .state 2>/dev/null || echo "")
+    state=$(gh issue view "$n" --repo "$(repo_path "$full")" --json state -q .state 2>/dev/null || echo "")
     [[ "$state" == "CLOSED" ]] && closed=$(jq -c --arg k "$key" '. + [$k]' <<<"$closed")
   done
   local drop
-  drop=$(launches | jq --argjson closed "$closed" '[.[] | ("\(.full)#\(.issue)") as $k | select(.closed_at != null or (($closed | index($k)) != null))] | length')
+  drop=$(launches | jq --argjson closed "$closed" '[.[] | ("\(.repo)#\(.issue)") as $k | select(.closed_at != null or (($closed | index($k)) != null))] | length')
   say "cleanup: launches: dropping $drop closed record(s); $(jq -r 'length' <<<"$closed") closed ticket(s) forgotten in resumes, orphans and alerts"
   $DRY_RUN && return 0
-  launches | jq -c --argjson closed "$closed" '[.[] | ("\(.full)#\(.issue)") as $k | select(.closed_at == null and (($closed | index($k)) == null))]' | write_atomic "$LAUNCHES"
+  launches | jq -c --argjson closed "$closed" '[.[] | ("\(.repo)#\(.issue)") as $k | select(.closed_at == null and (($closed | index($k)) == null))]' | write_atomic "$LAUNCHES"
   json_file_or "$RESUMES" '{}' | jq -c --argjson closed "$closed" 'with_entries(select(.key as $k | $closed | index($k) | not))' | write_atomic "$RESUMES"
   json_file_or "$ORPHANS" '[]' | jq -c --argjson closed "$closed" 'map(select(. as $k | $closed | index($k) | not))' | write_atomic "$ORPHANS"
   for key in $(jq -r '.[]' <<<"$closed"); do
@@ -815,12 +849,14 @@ main() {
   if $CLEANUP; then
     take_lock_wait
     OWNER_LOGIN=$(owner)
+    migrate_step
     cleanup_step
     $DRY_RUN && say "dry run: nothing changed"
     return 0
   fi
   take_lock
   OWNER_LOGIN=$(owner)
+  migrate_step
   load_agents
   record_step
   find_work

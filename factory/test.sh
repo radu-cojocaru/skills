@@ -27,6 +27,9 @@ echo "bash -n: ok"
 )
 echo "transcript_path: ok"
 
+# Repo keys, clone_dir, the URL helpers and the state migration.
+bash factory/lib.test.sh
+
 tests=(factory/*.test.mjs)
 if [[ -e "${tests[0]}" ]]; then
   node --test "${tests[@]}"

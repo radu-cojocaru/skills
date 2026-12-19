@@ -103,7 +103,7 @@ Run the checks with `factory/test.sh`.
 | `SESSION_MAX_PCT` | `70` | skip launches at or above this 5-hour usage |
 | `WEEKLY_MAX_PCT` | `90` | skip launches at or above this weekly usage |
 | `DEFAULT_MODEL` | `sonnet` | model when the ticket has no `model:*` label |
-| `REPOS_DIR` | `$HOME` | where repo clones live (`$REPOS_DIR/<repo>`) |
+| `REPOS_DIR` | `$HOME` | where repo clones live (`$REPOS_DIR/<repo>` for a GitHub repo) |
 | `EXCLUDE_REPOS` | empty | space-separated repo names to skip |
 | `WWW_DIR` | `/srv/ship-factory/www` | where the dashboard page is written |
 | `PUSHOVER_TOKEN`, `PUSHOVER_USER` | empty | alerts; without them, log only |
@@ -111,6 +111,8 @@ Run the checks with `factory/test.sh`.
 | `NODE_BIN_DIR` | fnm's `default` alias | prepended to `PATH` so cron finds `node` |
 
 State lives in `~/skills-factory/factory/.local/state/`: the lock, setup markers, launch records, the usage gate's reset time, the event log and the last-tick heartbeat.
+
+State keys every repo as `<host>/<full-path>` (`github.com/<owner>/<repo>`), and every ticket as `<repo key>#<n>`. A setup marker is the file `state/setup/<host>/<full-path>`. GitHub clones stay at `$REPOS_DIR/<repo>`. Each tick starts by rewriting state from before keys had hosts (`<owner>/<repo>`, `state/setup/<repo>`); it finds old entries by shape, so it changes nothing once done. The event log is never rewritten: the dashboard reads its old keys as GitHub ones.
 
 Two warnings:
 

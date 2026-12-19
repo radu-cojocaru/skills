@@ -3,6 +3,8 @@
 // {actions} on stdout. The tick gathers the facts and carries out the
 // actions. See stale.test.mjs.
 //
+// Keys are "<repo key>#<n>" (github.com/<owner>/<repo>#<n>), opaque here.
+//
 // Input: {now, gate_open, grace_secs, tickets, launches}
 //   tickets   in-flight tickets from the Record step, each
 //             {key, labels, session: {id, sessionId, state, name} | null, live, resume: {session_id, resumed_at} | null, orphaned}

@@ -2,8 +2,9 @@
 # setup-repo.sh <owner/repo>: prepare one repo for the factory. Idempotent.
 # Clones it, creates missing labels, notes a CLAUDE.md without a Shipping
 # section, checks the clone is trusted, and writes the marker
-# state/setup/<repo> only when everything the tick needs is in place.
-# Never writes ~/.claude.json.
+# state/setup/github.com/<owner>/<repo> only when everything the tick needs
+# is in place. Never writes ~/.claude.json. GitHub only for now: a
+# <host>/<path> argument is refused.
 
 source "$(dirname "$0")/lib.sh"
 require_tools gh git jq
@@ -12,11 +13,19 @@ if [[ $# -ne 1 || "$1" != */* ]]; then
   echo "usage: $0 <owner/repo>" >&2
   exit 1
 fi
+# owner/repo has exactly two segments and no dot in the owner; anything else
+# names a host (gitlab.example.com/group/project, github.com/owner/repo).
+if [[ "$(normalize_key "$1")" == "$1" ]]; then
+  echo "error: $1 looks like <host>/<path>. Only GitHub repos, given as <owner/repo>, can be set up so far." >&2
+  exit 1
+fi
 
 FULL=$1
+KEY=$(normalize_key "$FULL")
 REPO=${FULL#*/}
-CLONE="$REPOS_DIR/$REPO"
-MARKER="$STATE_DIR/setup/$REPO"
+CLONE=$(clone_dir "$KEY")
+MARKER="$STATE_DIR/setup/$KEY"
+OLD_MARKER="$STATE_DIR/setup/$REPO"   # before keys had hosts; the tick migrates it
 ok=true
 
 LABELS=(draft agent:ready agent:working agent:review agent:implemented agent:done agent:failed no-automerge model:opus model:fable human)
@@ -80,6 +89,8 @@ if $ok; then
   echo "marker:  written  $MARKER"
 else
   rm -f "$MARKER"
+  # Or the next tick would migrate it into the marker just removed.
+  [[ -f "$OLD_MARKER" ]] && rm -f "$OLD_MARKER"
   echo "marker:  not written"
   exit 1
 fi

@@ -3,14 +3,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildRuns, render, duration, relative } from "./render.mjs";
+import { buildRuns, render, duration, relative, repoShort } from "./render.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const NOW = Date.parse("2026-10-15T12:30:00Z");
 const events = readFileSync(join(here, "fixtures", "events.jsonl"), "utf8")
   .split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
 
-const byKey = (runs, repo, issue) => runs.filter((r) => r.repo === repo && r.issue === issue);
+// The fixture is written in the old <owner>/<repo> format: every run below is
+// found under the github.com/ key it now reads as.
+const byKey = (runs, repo, issue) => runs.filter((r) => r.repo === `github.com/${repo}` && r.issue === issue);
 
 test("runs are grouped on repo + issue; the same number in two repos is two runs", () => {
   const runs = buildRuns(events, NOW);
@@ -90,7 +92,7 @@ test("each Needs you category is in the rendered page", () => {
   assert.match(needs, /failed.*#62.*Tests red after the one fix/);
   assert.match(needs, /held.*#60.*PR #9.*Gate failed: no-automerge/);
   assert.match(needs, /no agent.*#61.*in flight, no agent found/);
-  assert.match(needs, /needs setup.*owner\/new.*setup-repo\.sh owner\/new/);
+  assert.match(needs, /needs setup.*github\.com\/owner\/new.*setup-repo\.sh owner\/new</);
   // owner/later was launched after its needs_setup, so it cleared.
   assert.ok(!needs.includes("owner/later"));
   // A failed ticket relaunched is no longer under Needs you.
@@ -121,4 +123,24 @@ test("duration and relative formatting", () => {
   assert.equal(duration(30 * 3600000), "1d 6h");
   assert.equal(relative("2026-10-15T12:25:00Z", NOW), "5m ago");
   assert.equal(relative("2026-10-15T14:00:00Z", NOW), "in 1h 30m");
+});
+
+test("old owner/repo events join new github.com/ events in one run", () => {
+  const runs = buildRuns([
+    { ts: "2026-10-15T10:00:00Z", type: "launch", repo: "owner/app", issue: 7, title: "x", agent: "ship-7", model: "opus" },
+    { ts: "2026-10-15T10:05:00Z", type: "claimed", repo: "owner/app", issue: 7, title: "x" },
+    { ts: "2026-10-15T10:30:00Z", type: "review", repo: "github.com/owner/app", issue: 7, title: "x" },
+    { ts: "2026-10-15T11:00:00Z", type: "merged", repo: "github.com/owner/app", issue: 7, title: "x", pr: { number: 9, url: "p" } },
+  ], NOW);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].repo, "github.com/owner/app");
+  assert.equal(runs[0].outcome, "merged");
+  assert.equal(runs[0].agent, "ship-7");
+  assert.deepEqual(runs[0].events, ["launch", "claimed", "review", "merged"]);
+});
+
+test("repoShort is the key's last path segment", () => {
+  assert.equal(repoShort("github.com/owner/app"), "app");
+  assert.equal(repoShort("gitlab.example.com/group/sub/project"), "project");
+  assert.equal(repoShort("owner/app"), "app");
 });
