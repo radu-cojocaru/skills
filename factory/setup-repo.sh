@@ -34,18 +34,18 @@ LABELS=(draft agent:ready agent:working agent:review agent:implemented agent:don
 if [[ -d "$CLONE/.git" ]]; then
   echo "clone:   found    $CLONE"
 else
-  gh repo clone "$FULL" "$CLONE" -- -q
+  forge_clone "$KEY" "$CLONE"
   echo "clone:   created  $CLONE"
 fi
 
 # 2. Labels.
-existing=$(gh label list --repo "$FULL" --limit 200 --json name -q '.[].name')
+existing=$(forge_label_list "$KEY")
 printf '\n%-20s %s\n' LABEL STATUS
 for label in "${LABELS[@]}"; do
   if grep -qxF "$label" <<<"$existing"; then
     printf '%-20s found\n' "$label"
   else
-    gh label create "$label" --repo "$FULL" >/dev/null
+    forge_label_create "$KEY" "$label"
     printf '%-20s created\n' "$label"
   fi
 done

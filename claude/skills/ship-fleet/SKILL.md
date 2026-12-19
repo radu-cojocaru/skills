@@ -8,6 +8,9 @@ background `/ship-bg` run. Each run merges its own PR and runs its own
 after-merge steps (`ship-bg/after-merge.md`), so nothing else needs
 launching. Report and stop. Do not wait around.
 
+The repo may be on GitHub or GitLab: `../forge/SKILL.md`, beside this skill's
+folder, says which and holds the commands whose wording matters.
+
 This skill only picks tickets and launches agents. It never edits code, never
 claims a label itself (`/ship-bg` claims its own), and never merges.
 
@@ -15,24 +18,27 @@ claims a label itself (`/ship-bg` claims its own), and never merges.
 
 ```
 claude agents --json
-gh issue list --search 'label:"agent:working","agent:review","agent:done"' --state open --json number,title,body,labels
 ```
 
-Ignore `"kind": "interactive"` rows from the first command — those are the
-user's own tabs, not agents.
+Ignore `"kind": "interactive"` rows — those are the user's own tabs, not
+agents.
 
-Every issue the second command returns is **in flight**: still being built,
+Then list the open issues carrying any of `agent:working`, `agent:review` or
+`agent:done`, with number, title, body and labels. Several label filters in
+one call AND together, so on GitHub use one OR search and on GitLab list once
+per label and merge (the forge notes show how).
+
+Every one of those issues is **in flight**: still being built,
 under review, or built and waiting to merge (an open issue only carries
-`agent:done` before its PR lands — merging auto-closes it via `Fixes #N`).
+`agent:done` before its PR lands — merging auto-closes it via `Closes #N`).
 Count them. That count is how much of the cap is already spent.
 
 ## 2. See what's ready
 
-```
-gh issue list --label agent:ready --state open --json number,title,body,createdAt
-```
+List the open issues labelled `agent:ready`, with number, title, body and
+creation date.
 
-If this is empty, say so and stop. Nothing to dispatch.
+If there are none, say so and stop. Nothing to dispatch.
 
 ## 3. Group every issue — in flight and ready — by the app it touches
 
@@ -82,10 +88,12 @@ ticket, which tickets were skipped as unclear — and stop.
 
 ## 5. Launch one `/ship-bg` per picked ticket
 
-For each picked ticket, build its agent name exactly as `/ship-ticket` does:
+For each picked ticket, build its agent name exactly as `/ship-ticket` does,
+with the forge notes' "Title only" command in the first line:
 
 ```
-slug=$(gh issue view <issue-id> --json title -q .title \
+title=$(<title-only command for issue-id>)
+slug=$(printf '%s\n' "$title" \
   | cut -d' ' -f1,2 \
   | tr '[:upper:]' '[:lower:]' \
   | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//' \

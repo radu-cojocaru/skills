@@ -1,6 +1,6 @@
 ---
 name: ship-status
-description: One table of every running ship agent, claimed ticket and open PR, across every private repo of the owner. Use when the user asks for status, or what is running.
+description: One table of every running ship agent, claimed ticket and open PR or MR, across every private repo of the owner on GitHub and GitLab. Use when the user asks for status, or what is running.
 disable-model-invocation: true
 ---
 
@@ -10,35 +10,33 @@ Read-only. Never claim a ticket, launch an agent, or push.
 
 Works from any directory, repo or not. It covers every private repo of the
 owner, not just the current one. It does not read the factory's state in
-`factory/.local/`: GitHub and the daemon are the only sources.
+`factory/.local/`: the forges and the daemon are the only sources.
 
 ## Gather
 
-Run all three. They are independent, so run them together.
+The forge commands are in `../forge/`, beside this skill's folder:
+`forge-github.md` and `forge-gitlab.md`, each under "Across repos" or
+"Across projects". Cover every forge you are logged in to; each notes file
+says how to tell.
+"PR" below means a merge request on GitLab.
 
-```
-claude agents --json --all
-owner=$(gh api user -q .login)
-for label in agent:working agent:review agent:done agent:failed; do
-  gh search issues --owner "$owner" --visibility private --archived=false --state open \
-    --label "$label" --json repository,number,title,updatedAt,labels,url
-done
-gh search prs --owner "$owner" --visibility private --archived=false --state open \
-  --json repository,number,title,url
-```
+These are independent, so run them together:
 
-`gh search` ANDs repeated `--label` flags, so one call with all four labels
-finds only tickets carrying every one of them, which is none. Search once per
-label and merge the results. A ticket can appear under two labels; count it
-once.
+- `claude agents --json --all`.
+- Per forge, the open issues on each of `agent:working`, `agent:review`,
+  `agent:done` and `agent:failed`: on GitHub in the logged-in owner's
+  private, unarchived repos; on GitLab in the projects you are a member of.
+  Take repo, number, title, labels, last update and URL.
+- Per forge, the open PRs in the same repos.
 
-Search returns neither the branch name nor CI or merge state (`gh search prs
---json` has no `headRefName`). Look those up per PR, for the few open ones
-whose title or number matches a ticket in the table:
+Label filters AND together on both forges, so one search with all four
+labels finds only tickets carrying every one of them, which is none. Search
+once per label and merge the results. A ticket can appear under two labels;
+count it once.
 
-```
-gh pr view <n> --repo <owner/repo> --json headRefName,statusCheckRollup,reviewDecision,mergeable
-```
+Search returns neither the branch name nor CI or merge state. Look those up
+per PR, for the few open ones whose title or number matches a ticket in the
+table, as the forge notes say.
 
 `agent:done` is in that search too, on purpose. An open ticket with
 `agent:done` is either mid-merge (its `/ship-bg` agent is still running the
@@ -58,7 +56,8 @@ alone is not enough: issue numbers repeat across repos, so `ship-42` in one
 clone and `ship-42` in another are two different tickets. When several
 sessions match, take the newest `startedAt`.
 
-If `gh` fails, still report the agents. Say which part is missing.
+If a forge CLI fails, still report the agents and the other forge. Say which
+part is missing.
 
 ## Report
 
@@ -81,7 +80,7 @@ Then, under the table, only the rows that need the user, each with its repo:
 
 - **Needs you.** Every `agent:failed` ticket, one line each: repo, issue,
   title, and the reason, which is the first line of the issue's last comment
-  (`gh issue view <n> --repo <repo> --json comments -q '.comments[-1].body'`).
+  (the forge notes' "Last comment").
   A `/ship-bg` run that aborted after claiming, the factory's stale check, or
   a declined launch set the label; relabelling the ticket `agent:ready` is
   how a human retries it.
@@ -106,10 +105,8 @@ Then, under the table, only the rows that need the user, each with its repo:
   named in its PR comment. Never merge from here. While the agent is still
   running, list it as `merging`, not held — a manual merge underneath it
   races the agent's own rebase.
-- **Open `human` issues** from after-merge hand-offs, across the owner's
-  private repos:
-  `gh search issues --owner "$owner" --visibility private --archived=false --state open --label human --json repository,number,title,url`.
-  One line each, with the repo.
+- **Open `human` issues** from after-merge hand-offs: the same search as
+  above, on the `human` label. One line each, with the repo.
 
 ## Rules
 

@@ -1,6 +1,6 @@
 ---
 name: ship-ticket
-description: "Ship a ready issue: launch a background agent that implements it, gets the branch reviewed by a fresh agent, applies the findings, then opens the PR. Optionally takes a model alias to run on."
+description: "Ship a ready issue (GitHub or GitLab): launch a background agent that implements it, gets the branch reviewed by a fresh agent, applies the findings, then opens the PR. Optionally takes a model alias to run on."
 argument-hint: <issue-id> [sonnet|opus|fable]
 disable-model-invocation: true
 ---
@@ -42,10 +42,13 @@ here.
 ## Launch it
 
 First build the agent name from the issue id plus the first two words of its
-title, so a list of running agents reads as tickets rather than numbers:
+title, so a list of running agents reads as tickets rather than numbers. The
+first line reads the title with the "Title only" command from
+`../forge/SKILL.md`'s notes for this repo's forge (GitHub or GitLab):
 
 ```
-slug=$(gh issue view <issue-id> --json title -q .title \
+title=$(<title-only command for issue-id>)
+slug=$(printf '%s\n' "$title" \
   | cut -d' ' -f1,2 \
   | tr '[:upper:]' '[:lower:]' \
   | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//' \
@@ -57,7 +60,7 @@ name="ship-<issue-id>${slug:+-$slug}"
 `ship-330-switch-on-demand`; `#346 Schedule monthly scans for subdomains…`
 becomes `ship-346-schedule-monthly`.
 
-The `${slug:+-$slug}` is the fallback that matters: if `gh` fails or the title
+The `${slug:+-$slug}` is the fallback that matters: if the forge CLI fails or the title
 is empty, `slug` is empty and the name degrades to plain `ship-<issue-id>`
 rather than a trailing hyphen. Never block the launch on a cosmetic name.
 
@@ -99,7 +102,7 @@ Every flag there is load-bearing:
   side effect.
 - `--name "$name"`, so `claude agents` and `/ship-status` show which ticket the
   agent is on — and now which ticket that is, without cross-referencing a
-  number against GitHub.
+  number against the forge.
 - `--remote-control "$name"`, so the run is reachable from the user's phone or
   another machine, under the same name. Give it the same string as `--name` —
   two names for one agent is worse than none.

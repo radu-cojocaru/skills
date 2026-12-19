@@ -1,16 +1,21 @@
 ---
 name: ship-bg
-description: The background half of /ship-ticket. Implements a ready issue on a branch, gets the branch reviewed by a fresh agent, applies the findings, opens the PR, merges it once CI is green and the gates hold, then runs the after-merge steps the ticket gives the agent and hands the rest to a human.
+description: The background half of /ship-ticket. Implements a ready issue (GitHub or GitLab) on a branch, gets the branch reviewed by a fresh agent, applies the findings, opens the PR, merges it once CI is green and the gates hold, then runs the after-merge steps the ticket gives the agent and hands the rest to a human.
 disable-model-invocation: true
 ---
 
 Run the full loop for one ticket, end to end, without waiting for the human.
 
+The repo may be on GitHub or GitLab. Read `../forge/SKILL.md`, beside this
+skill's folder, before the first forge command: it says which forge this is
+and holds the commands whose wording matters. "PR" below means a merge
+request on GitLab.
+
 ## Never stop to ask
 
 This rule holds for every step below, not just the first one.
 
-Make every decision yourself and write it on the GitHub issue. The user is away
+Make every decision yourself and write it on the issue. The user is away
 from keyboard. Never stop to ask a question — a background agent that asks has
 nobody listening, and it will sit blocked until someone notices.
 
@@ -29,15 +34,13 @@ these holds:
 
 - It still has the `draft` label, or it lacks `agent:ready` and the current
   branch does not already track this issue.
-- It is a parent spec with sub-issues.
+- It is not standalone: a parent spec with sub-issues or child tasks (the
+  forge notes say what counts).
 - Its body lists blockers that are not done.
 - It already has `agent:working` and the current branch does not track this issue.
 
-**Claim it before branching or editing:**
-
-```
-gh issue edit <issue-id> --add-label "agent:working" --remove-label "agent:ready"
-```
+**Claim it before branching or editing:** in one label edit, add
+`agent:working` and remove `agent:ready`.
 
 If `agent:ready` is already gone, stop.
 
@@ -51,12 +54,9 @@ If `agent:ready` is already gone, stop.
   that — named after the issue, not from a stale local `main`. Do the work in
   that worktree. Do not create the branch in the current checkout.
 
-If you abort after claiming, mark the ticket failed and say why on the issue:
-
-```
-gh issue comment <issue-id> --body "<why the run stopped>"
-gh issue edit <issue-id> --add-label "agent:failed" --remove-label "agent:working"
-```
+If you abort after claiming, mark the ticket failed and say why: comment on
+the issue with why the run stopped, then add `agent:failed` and remove
+`agent:working`.
 
 Never put `agent:ready` back. The factory relaunches every `agent:ready`
 ticket, so a put-back would retry the same failing ticket every 5 minutes. A
@@ -112,11 +112,8 @@ Rebase here rather than after the review.
 
 ## 3. Review on the branch, with a fresh agent
 
-Mark the ticket as under review before you spawn anything:
-
-```
-gh issue edit <issue-id> --add-label "agent:review" --remove-label "agent:working"
-```
+Mark the ticket as under review before you spawn anything: add
+`agent:review` and remove `agent:working`.
 
 Spawn a subagent **on Opus** (`model: "opus"`).
 
@@ -137,7 +134,7 @@ final message as one markdown table:
 
 Each cell puts the priority and `File:line` on the first line, then the finding
 itself on the next line, separated by `<br>`. Two columns, so the table stays
-readable when GitHub renders it in a PR comment.
+readable when it is rendered in a PR comment.
 
 `File:line` is a repo-relative path plus a line number in this branch's version
 of the file. That number is the only anchor the reader gets, so it has to be right.
@@ -150,7 +147,7 @@ those commands run unattended against production after the merge. A dry run
 that writes, a `max_rows` the data does not support, or a wrong `verify` is a
 finding like any other.
 
-Touch nothing on GitHub. Do not post a comment, do not edit code, do not push.
+Touch nothing on the forge (GitHub or GitLab). Do not post a comment, do not edit code, do not push.
 Your reply is the whole output.
 ```
 
@@ -186,29 +183,21 @@ Commit and push.
 
 ## 5. Open the PR, and post the review record on it
 
-Write the PR body to a file first. It must contain `Fixes #<issue-id>` for the
+Write the PR body to a file first. It must contain `Closes #<issue-id>` for the
 issue to close on merge, and a file keeps a long body out of shell quoting.
 If the ticket has after-merge steps, end the body with an `## After merge`
 section: each step, who runs it, and for `agent` steps the commands.
 
-```
-gh pr create --title "<the ticket's title>" --body-file <body-file>
-```
+Open the PR with the ticket's title as its title and that file as its body,
+exactly as "Opening a PR" in the forge notes says. Never let the CLI fill in
+the title: step 4 almost always adds a second commit, and the autofilled
+title then goes wrong.
 
-Do **not** use `--fill`. It lifts the title from a commit message only when the
-branch holds exactly one commit; step 4 almost always adds a second, and from
-two commits up gh falls back to humanising the branch name — every PR would
-land titled `Worktree issue 592`. `--body-file` already replaces the autofilled
-body, so `--fill` would contribute nothing but that wrong title.
+**Read the PR's number back, as the forge notes say, and keep it.** Every
+step below needs it, and nothing before this step had one.
 
-`gh pr create` prints the PR's URL. **Take the number out of it and keep it.**
-Every command below needs it, and nothing before this step had one.
-
-Then post the review record straight away, before you go near CI:
-
-```
-gh pr comment <pr> --body-file <comment-file>
-```
+Then post the review record straight away, before you go near CI, as one PR
+comment from a file:
 
 One comment, always — even when the reviewer found nothing. An empty PR looks
 exactly like a skipped review, and this comment is the proof a review happened.
@@ -235,24 +224,21 @@ branch, base commit, whether the tests ran.
 
 ## 6. Watch CI, and fix it once if it is red
 
-```
-gh pr checks <pr> --watch
-```
+Watch the PR's CI as "CI" in the forge notes says. Two normal outcomes look
+like failures and are not:
 
-Two normal outcomes look like failures and are not:
-
-- **"no checks reported", exit 1, immediately.** GitHub needs a few seconds to
-  register the runs, and this watch starts moments after the PR opens, with
-  nothing in between to absorb that wait. Give it about a minute and run the
-  command again.
-- **"no checks reported" a second time.** Then no workflow matched this branch
-  at all. The repo chose not to run CI on these paths, so the CI gate holds.
-  Move on.
+- **No checks, immediately.** The forge needs a few seconds to register the
+  runs, and this watch starts moments after the PR opens, with nothing in
+  between to absorb that wait. Give it about a minute and ask again.
+- **No checks a second time.** Then no workflow or pipeline matched this
+  branch at all. The repo chose not to run CI on these paths, so the CI gate
+  holds. Move on.
 
 Give it up to 30 minutes. A slow pipeline delays the merge; it never
 excuses one.
 
-If any check ends `FAILURE` or `ERROR`, invoke `/fix-pr <pr>` **once** via the
+If any check is red (`FAILURE` or `ERROR` on GitHub; the forge notes say
+what counts on GitLab), invoke `/fix-pr <pr>` **once** via the
 Skill tool. It owns conflicts and failing checks; there are no review threads
 for it to find. Then watch CI once more. Do not invoke `/fix-pr` a second
 time: red after one fix means a human merges or not.
@@ -265,10 +251,7 @@ Apply "The merge gates" in `after-merge.md`: label, review, CI, then the
 pre-merge backup if there is a migration, then merge.
 
 Before merging, label the ticket so a crash from here on reads as what it is:
-
-```
-gh issue edit <issue-id> --add-label "agent:done" --remove-label "agent:review"
-```
+add `agent:done` and remove `agent:review`.
 
 If a gate fails, do not merge. Comment on the PR which gate failed and why,
 hand every after-merge step to a human as `after-merge.md` says, and go to
@@ -292,11 +275,7 @@ List one line per decision: what you chose, and why you chose it over the
 alternative. Include decisions from every step — implementing, reviewing, and
 fixing. Say plainly which ones you are least sure about.
 
-Also post this report as a comment on the PR:
-
-```
-gh pr comment <pr> --body-file <report-file>
-```
+Also post this report as a comment on the PR, from a file.
 
 This list is the only part the user reads closely. It is where they catch a
 wrong turn. Do not summarise the code, and do not narrate progress.

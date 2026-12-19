@@ -3,6 +3,10 @@
 Read the **Shipping** section of `CLAUDE.md` first. If there is none, merge as
 usual and hand every after-merge step to a human.
 
+The commands below are the forge's: `../forge/SKILL.md` says which forge and
+holds them. On GitLab, deploys cannot be confirmed yet, so every `agent` step
+becomes `human` and the deploy is reported unverified.
+
 ## Who runs what
 
 The ticket's `## After merge` section says, step by step, whether the agent
@@ -48,16 +52,16 @@ first: the whole database where Shipping says to, otherwise the tables a
 destructive migration (drop, delete, rewrite) touches. A failed backup fails
 the gate.
 
-Merge with `gh pr merge <pr> --squash --delete-branch`. If it fails, comment
-what `gh` said and stop. Never retry blind.
+Squash-merge and delete the branch, as "Merging" in the forge notes says. If
+it fails, comment what the CLI said and stop. Never retry blind.
 
 ## Confirm the deploy
 
 Steps run against the new code or not at all. For each target a step uses:
 
-1. Find the deploy run for the merge commit: `gh run list --workflow <file>
---commit <sha>`; retry for two minutes if empty. `gh run watch <id>
---exit-status`, 20-minute ceiling.
+1. Find the deploy run for the merge commit and watch it to the end, as
+   "Confirming a deploy" in the forge notes says; retry for two minutes if
+   none is listed yet. 20-minute ceiling.
 2. A cancelled or missing run passes only if step 3 does — a later push may
    have deployed this commit.
 3. The host is live and healthy on the merge commit, as Shipping says.
