@@ -24,8 +24,9 @@ Ignore `"kind": "interactive"` rows — those are the user's own tabs, not
 agents.
 
 Then list the open issues carrying any of `agent:working`, `agent:review` or
-`agent:done`, with number, title, body and labels. Ask for the three labels
-as one OR, not three ANDed filters (the forge notes show how).
+`agent:done`, with number, title, body and labels. Several label filters in
+one call AND together, so on GitHub use one OR search and on GitLab list once
+per label and merge (the forge notes show how).
 
 Every one of those issues is **in flight**: still being built,
 under review, or built and waiting to merge (an open issue only carries

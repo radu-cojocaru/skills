@@ -110,6 +110,7 @@ const FORGES = {
       cliJson("gh", ["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,state"]),
     issueState: (n) => cliJson("gh", ["issue", "view", String(n), "--json", "state"])?.state ?? null,
     prState: (n) => cliJson("gh", ["pr", "view", String(n), "--json", "state"])?.state ?? null,
+    trustHash: true,
   },
   gitlab: {
     prsFor: (branch) => {
@@ -118,6 +119,7 @@ const FORGES = {
     },
     issueState: (n) => gitlabState(cliJson("glab", ["issue", "view", String(n), "-F", "json"])?.state),
     prState: (n) => gitlabState(cliJson("glab", ["mr", "view", String(n), "-F", "json"])?.state),
+    trustHash: false,
   },
 };
 
@@ -268,9 +270,14 @@ function daemonRunning() {
  * So only count the forms a launch actually writes: `#N`, `/ship-bg N`, and
  * the `<command-args>N</command-args>` a slash-command invocation records.
  * Anything else is "cannot answer", which the caller treats as live.
+ *
+ * On GitLab a bare `#N` does not count either. Issues and merge requests are
+ * numbered apart there, and the skills call an MR a "PR", so "PR #549
+ * launched" would look up issue 549, an unrelated ticket.
  */
-function ticketNumberIn(intent) {
-  const patterns = [/#(\d+)\b/, /\bship-bg\s+(\d+)\b/, /<command-args>\s*(\d+)\b/];
+function ticketNumberIn(intent, trustHash = true) {
+  const patterns = [/\bship-bg\s+(\d+)\b/, /<command-args>\s*(\d+)\b/];
+  if (trustHash) patterns.unshift(/#(\d+)\b/);
   for (const pattern of patterns) {
     const hit = pattern.exec(intent);
     if (hit) return Number(hit[1]);
@@ -295,7 +302,7 @@ function ticketNumberIn(intent) {
 function ticketIsClosed(dir) {
   const record = readRecord(dir);
   if (!record) return false;
-  const ticket = ticketNumberIn(record.intent ?? "");
+  const ticket = ticketNumberIn(record.intent ?? "", forge.trustHash);
   if (ticket !== null) {
     const state = forge.issueState(ticket);
     if (state !== null) return state === "CLOSED";

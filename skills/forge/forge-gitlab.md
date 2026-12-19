@@ -39,10 +39,11 @@ runs against a GitLab instance. Where the docs are silent, a line says so.
 ## Opening an MR
 
 ```
-glab mr create --title "<title>" --description-file <body-file> --target-branch main --yes
+glab mr create --title "<title>" --description-file <body-file> --yes
 ```
 
-Push the branch first. Do not use `--fill`: it takes the title and
+Push the branch first. Leave out `--target-branch`: glab then targets the
+project's default branch, the only one `Closes #<n>` works on. Do not use `--fill`: it takes the title and
 description from the commits and pushes on its own. Leave out `--auto-merge`;
 the merge gates decide when to merge.
 
@@ -70,8 +71,10 @@ print JSON while live. The rules match GitHub's:
 - **No pipeline a second time.** Nothing in `.gitlab-ci.yml` matched this
   branch, so the CI gate passes.
 - Still pending or running after 30 minutes fails the gate.
-- `failed` or `canceled` is red. `glab ci get --merge-request <iid> --with-job-details`
-  lists the jobs; read the failed job's log on its page.
+- `failed` is red. `canceled` is neither red nor green, like a cancelled
+  check on GitHub: it does not pass the gate.
+- `glab ci get --merge-request <iid> --with-job-details` lists the jobs; read
+  the failed job's log on its page.
 
 ## An MR's state
 

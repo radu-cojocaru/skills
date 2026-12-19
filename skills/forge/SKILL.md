@@ -16,7 +16,9 @@ Decide once per repo, from the clone you work in:
    that wins. It is for odd setups, such as a mirror.
 2. Otherwise read `git remote get-url origin`. A `github.com` host means
    GitHub, and the CLI is `gh`. Any other host means GitLab, and the CLI is
-   `glab`, which reads the host from that remote itself.
+   `glab`, which reads the host from that remote itself. A GitHub repo
+   behind an SSH host alias (`git@github-work:…`), on GitHub Enterprise, or
+   cloned from a local mirror needs the `Forge: github` line.
 
 Then read the notes for that forge, beside this file:
 

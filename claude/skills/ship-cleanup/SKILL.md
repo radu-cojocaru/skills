@@ -72,7 +72,8 @@ back to the PRs in `children`. Ticket closed → the agent is a corpse, and the
 record goes. Ticket open, or the forge cannot answer → treated as live and kept.
 
 Only an explicit reference counts as a ticket: `#N`, `/ship-bg N`, or the
-`<command-args>N</command-args>` a slash command records. A bare number in
+`<command-args>N</command-args>` a slash command records. On GitLab `#N`
+does not count, since issues and merge requests are numbered apart there. A bare number in
 `intent` is free text the agent wrote — "Bump Node 24 in CI" must not resolve
 to issue 24 — and reads as "cannot answer", so the record is kept.
 
