@@ -1,6 +1,6 @@
 ---
 name: ship-cleanup
-description: Remove what finished /ship-ticket runs left behind — merged worktrees, their branches, stale refs, and dead background-agent records.
+description: Remove what finished /ship-ticket runs left behind — merged worktrees, their branches, stale refs, and dead background-agent records. Works on GitHub and GitLab repos.
 disable-model-invocation: true
 ---
 
@@ -16,6 +16,10 @@ A finished `/ship-ticket` leaves five things behind, and none of them clears its
 
 `ship-cleanup.mjs` beside this file does all of it. Do not run the git commands
 by hand — the script carries the safety checks.
+
+It asks the repo's forge, GitHub (`gh`) or GitLab (`glab`), whether tickets
+and PRs are done. It tells them apart by the rule in `../forge/SKILL.md`: a
+`Forge:` line in `CLAUDE.md`, else the host of `origin`.
 
 ## Run it
 
@@ -63,9 +67,9 @@ tells you nothing either. A record can read `working — PR launched, awaiting
 CI` for a ticket that closed days ago and a PR that was never opened.
 
 So the script does not trust the status. For any record that claims `working`
-or `blocked`, it asks GitHub about the ticket in the record's `intent`, falling
+or `blocked`, it asks the forge about the ticket in the record's `intent`, falling
 back to the PRs in `children`. Ticket closed → the agent is a corpse, and the
-record goes. Ticket open, or GitHub cannot answer → treated as live and kept.
+record goes. Ticket open, or the forge cannot answer → treated as live and kept.
 
 Only an explicit reference counts as a ticket: `#N`, `/ship-bg N`, or the
 `<command-args>N</command-args>` a slash command records. A bare number in
@@ -93,22 +97,22 @@ swept up the moment its PR lands.
 Two more details worth knowing, because they are why the checks look the way
 they do:
 
-- **Merged is asked of GitHub, not git.** A squash merge leaves no ancestry, so
-  `git branch --merged` reports a landed branch as unmerged. The script asks
-  `gh pr list --head <branch>` instead, and deletes with `-D` for the same
-  reason.
+- **Merged is asked of the forge, not git.** A squash merge leaves no
+  ancestry, so `git branch --merged` reports a landed branch as unmerged. The
+  script asks the forge for the PR or MR whose head is the pushed branch
+  instead, and deletes with `-D` for the same reason.
 - **Only `.claude/worktrees/` is in scope.** Worktrees elsewhere on the machine
   belong to something else and are never listed.
 
 A job record is removed when its id is absent from `claude agents --json`
 (the agent is gone), when its state is `done` or `stopped`, or when it claims
-to be live but its ticket is closed on GitHub. If that command does not answer,
+to be live but its ticket is closed on the forge. If that command does not answer,
 the script leaves every job record alone, keeps the daemon up, and says so.
 
 - **Only this repo's job records are in scope.** `~/.claude/jobs/` is shared
   by every repo on the machine. The script touches a record only when the
   agent was launched from this repo, by the `cwd` in its `state.json`. Its
-  ticket check asks `gh` about this repo, so it can't judge another repo's
+  ticket check asks the forge about this repo, so it can't judge another repo's
   ticket numbers. Run it from each repo to clean that repo's records.
 - **A live agent anywhere keeps the daemon up.** Stopping the daemon ends
   every background agent on the machine, so a `working` or `blocked` agent in

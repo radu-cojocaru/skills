@@ -1,9 +1,12 @@
 ---
 name: draft
-description: Capture given text as a GitHub issue labeled draft, generating a title from the text. Use when the user runs /draft or asks to file a draft issue.
+description: Capture given text as an issue (GitHub or GitLab) labeled draft, generating a title from the text. Use when the user runs /draft or asks to file a draft issue.
 ---
 
-Take the given text and file it as a GitHub issue with the `draft` label. Do not add `agent:ready`.
+Take the given text and file it as an issue with the `draft` label. Do not add `agent:ready`.
+
+The repo may be on GitHub or GitLab. `../forge/SKILL.md`, beside this skill's
+folder, says which and holds the commands whose wording matters.
 
 If no text was given, ask for it and stop.
 

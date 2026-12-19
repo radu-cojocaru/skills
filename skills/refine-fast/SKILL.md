@@ -1,14 +1,17 @@
 ---
 name: refine-fast
-description: Refine a GitHub issue into a ticket an agent can implement alone, deciding everything reversible without asking. Use when the user wants refinement to move fast.
+description: Refine an issue (GitHub or GitLab) into a ticket an agent can implement alone, deciding everything reversible without asking. Use when the user wants refinement to move fast.
 disable-model-invocation: true
 ---
 
 Turn a draft issue into a ticket an agent can implement without help. Move
 fast. Aim for one round of questions, or none.
 
-A GitHub issue ID is usually given. If not, fetch the first 5 open drafts
-(`gh issue list --label draft --state open --limit 5`) and ask which one.
+The repo may be on GitHub or GitLab. `../forge/SKILL.md`, beside this skill's
+folder, says which and holds the commands whose wording matters.
+
+An issue ID is usually given. If not, fetch the first 5 open issues labelled
+`draft` and ask which one.
 
 ## 1. Read
 
@@ -112,11 +115,8 @@ turn it into the slow one.
 
 ## 5. Write the ticket
 
-Write the refined description and the implementation plan into the issue body:
-
-```
-gh issue edit <id> --body-file <file>
-```
+Write the refined description and the implementation plan to a file, then
+replace the issue body with it.
 
 The issue is the single place the plan lives. Only if the plan is too large for
 a readable issue, save it as a `.md` in the relevant `docs/` folder and link it.
@@ -130,9 +130,7 @@ autonomously, with nobody to ask.
 
 ## 6. Hand off
 
-```
-gh issue edit <id> --add-label "agent:ready" --remove-label draft
-```
+In one label edit, add `agent:ready` and remove `draft`.
 
 Then say, in three lines: what the ticket does, what you decided alone that is
 worth a second look, and that it is labeled `agent:ready`.

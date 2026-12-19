@@ -56,7 +56,7 @@ function shipWorktrees() {
   return found;
 }
 
-/** The branch name GitHub knows this worktree by. The local branch can differ
+/** The branch name the forge knows this worktree by. The local branch can differ
  *  from what was pushed — /ship-ticket names its worktree branch `worktree-ship-N`
  *  while the PR head is `ship-N` — and a PR is only findable by its head. */
 function remoteBranchFor(path, localBranch) {
@@ -70,8 +70,26 @@ function remoteBranchFor(path, localBranch) {
   return slash === -1 ? upstream : upstream.slice(slash + 1);
 }
 
-function ghJson(args) {
-  const raw = run("gh", args, { allowFail: true });
+/** The host of a git remote URL: git@host:path, ssh://user@host:port/path,
+ *  https://host/path. Null when there is none. */
+function remoteHost(url) {
+  const hit = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^:/]+)/i.exec(url ?? "");
+  return hit ? hit[1].toLowerCase() : null;
+}
+
+/** "github" or "gitlab", by the forge skill's rule (skills/forge/SKILL.md):
+ *  a `Forge: github|gitlab` line in CLAUDE.md wins; otherwise origin's host,
+ *  github.com for GitHub and any other host for GitLab. No origin at all
+ *  reads as GitHub, as before forges were told apart. */
+function forgeFor(claudeMd, originUrl) {
+  const declared = /^Forge:\s*(github|gitlab)\s*$/im.exec(claudeMd ?? "");
+  if (declared) return declared[1].toLowerCase();
+  const host = remoteHost(originUrl);
+  return host === null || host === "github.com" ? "github" : "gitlab";
+}
+
+function cliJson(cmd, args) {
+  const raw = run(cmd, args, { allowFail: true });
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -80,22 +98,50 @@ function ghJson(args) {
   }
 }
 
-/** MERGED / OPEN / CLOSED / NONE for a branch, from GitHub rather than git —
+// Every answer in GitHub's spelling: OPEN, CLOSED, MERGED. A call that fails
+// or does not parse answers null, which callers read as "cannot answer".
+const GITLAB_STATES = { opened: "OPEN", locked: "OPEN", closed: "CLOSED", merged: "MERGED" };
+const gitlabState = (s) => GITLAB_STATES[s] ?? null;
+
+const FORGES = {
+  github: {
+    /** The newest PR whose head is <branch>, as [{number, state}], or null. */
+    prsFor: (branch) =>
+      cliJson("gh", ["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,state"]),
+    issueState: (n) => cliJson("gh", ["issue", "view", String(n), "--json", "state"])?.state ?? null,
+    prState: (n) => cliJson("gh", ["pr", "view", String(n), "--json", "state"])?.state ?? null,
+  },
+  gitlab: {
+    prsFor: (branch) => {
+      const list = cliJson("glab", ["mr", "list", "--source-branch", branch, "--all", "--per-page", "1", "-F", "json"]);
+      return Array.isArray(list) ? list.map((mr) => ({ number: mr.iid, state: gitlabState(mr.state) ?? "UNKNOWN" })) : null;
+    },
+    issueState: (n) => gitlabState(cliJson("glab", ["issue", "view", String(n), "-F", "json"])?.state),
+    prState: (n) => gitlabState(cliJson("glab", ["mr", "view", String(n), "-F", "json"])?.state),
+  },
+};
+
+function readIfExists(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+const forge =
+  FORGES[
+    forgeFor(
+      readIfExists(join(repoRoot, "CLAUDE.md")),
+      run("git", ["remote", "get-url", "origin"], { allowFail: true }),
+    )
+  ];
+
+/** MERGED / OPEN / CLOSED / NONE for a branch, from the forge rather than git —
  *  a squash merge leaves no ancestry, so `git branch --merged` reports a
  *  landed branch as unmerged. */
 function prStateFor(branch) {
-  const list = ghJson([
-    "pr",
-    "list",
-    "--head",
-    branch,
-    "--state",
-    "all",
-    "--limit",
-    "1",
-    "--json",
-    "number,state",
-  ]);
+  const list = forge.prsFor(branch);
   if (list === null) return { state: "UNKNOWN", number: null };
   const [pr] = list;
   return pr ? { state: pr.state, number: pr.number } : { state: "NONE", number: null };
@@ -124,7 +170,7 @@ function looksMachineMade(path) {
 /** Background-agent id → {state, name, cwd}, from the daemon. A record is a
  *  leftover once its agent is gone, `done`, or `stopped` — stopped means the
  *  user already looked and killed it. `working` and `blocked` are checked
- *  against GitHub before being kept; see ticketIsClosed(). */
+ *  against the forge before being kept; see ticketIsClosed(). */
 function agentStates() {
   const raw = run("claude", ["agents", "--json", "--all"], { allowFail: true });
   if (!raw) return null;
@@ -233,7 +279,7 @@ function ticketNumberIn(intent) {
 }
 
 /**
- * Is the ticket this agent was working on already finished on GitHub?
+ * Is the ticket this agent was working on already finished on the forge?
  *
  * An agent's own `working` / `blocked` is not evidence that anything is live.
  * An agent that dies mid-wait keeps saying `working` forever, and the daemon
@@ -242,7 +288,7 @@ function ticketNumberIn(intent) {
  * #538 still read `working — PR #549 launched, awaiting CI`: the issue had
  * closed two days earlier and #549 was never opened at all.
  *
- * So ask GitHub, not the record. The ticket number in `intent` is the
+ * So ask the forge, not the record. The ticket number in `intent` is the
  * strongest signal; the PRs in `children` are the fallback when there is no
  * ticket. Anything we cannot answer counts as live, and is kept.
  */
@@ -251,8 +297,8 @@ function ticketIsClosed(dir) {
   if (!record) return false;
   const ticket = ticketNumberIn(record.intent ?? "");
   if (ticket !== null) {
-    const issue = ghJson(["issue", "view", String(ticket), "--json", "state"]);
-    if (issue) return issue.state === "CLOSED";
+    const state = forge.issueState(ticket);
+    if (state !== null) return state === "CLOSED";
   }
   const prs = (record.children ?? [])
     .filter((c) => c.kind === "pr")
@@ -260,8 +306,8 @@ function ticketIsClosed(dir) {
     .filter(Number.isFinite);
   if (prs.length === 0) return false;
   return prs.every((pr) => {
-    const data = ghJson(["pr", "view", String(pr), "--json", "state"]);
-    return data !== null && data.state !== "OPEN";
+    const state = forge.prState(pr);
+    return state !== null && state !== "OPEN";
   });
 }
 
@@ -305,7 +351,7 @@ if (states === null) {
 } else if (existsSync(JOBS_DIR)) {
   // ~/.claude/jobs is machine-wide. Touch only the records of agents launched
   // from this repo; every other repo's records are its own cleanup's to judge.
-  // ticketIsClosed() asks `gh` about this repo, so it would read another
+  // ticketIsClosed() asks the forge about this repo, so it would read another
   // repo's ticket number against the wrong issue.
   //
   // Stopping the daemon ends every background agent on the machine, so a live
@@ -340,7 +386,7 @@ if (states === null) {
     } else if (state === undefined || state === "done" || state === "stopped") {
       actions.push({ kind: "job", item, path: dir });
     } else if (ticketIsClosed(dir)) {
-      // Says `working` or `blocked`, but its ticket is closed on GitHub. The
+      // Says `working` or `blocked`, but its ticket is closed on the forge. The
       // agent died mid-wait and the daemon has been reviving the corpse.
       actions.push({ kind: "job", item, path: dir, note: `${state}, but its ticket is closed` });
     } else if (state === "blocked") {

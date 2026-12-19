@@ -14,6 +14,8 @@ npx skills add https://github.com/radu-cojocaru/skills/tree/main/claude -g -a cl
 
 `-g` puts them in the home directory, so every project on that machine sees them. Drop `-g` to install into the current repo instead.
 
+The Claude-only skills read `../forge/` from the root install, so install both into the same place.
+
 Update a machine that already has them:
 
 ```bash
@@ -22,7 +24,7 @@ npx skills update -g -y
 
 ## Workflow
 
-How a piece of work goes from an idea to `main`. Every step is a GitHub issue changing labels: `draft` → `agent:ready` → `agent:working` → `agent:done` → closed by the merged PR. A run that aborts after claiming its ticket leaves it on `agent:failed` with a comment saying why; relabel it `agent:ready` to retry. `/implement` uses `agent:implemented` instead of `agent:done`, as before.
+How a piece of work goes from an idea to `main`. Every step is an issue changing labels, on GitHub or GitLab: `draft` → `agent:ready` → `agent:working` → `agent:done` → closed by the merged PR. A run that aborts after claiming its ticket leaves it on `agent:failed` with a comment saying why; relabel it `agent:ready` to retry. `/implement` uses `agent:implemented` instead of `agent:done`, as before.
 
 Two optional labels pick the model: `model:opus` and `model:fable`. The factory reads them when it launches a ticket; without one it uses its default model. `/ship-ticket` ignores them and takes the model as an argument.
 
@@ -158,16 +160,23 @@ Without the directory the tick logs that the page was not rendered and carries o
 
 - `audit-markdowns` — check project markdown against the code
 - `cleanup-branches` — delete local branches whose PRs were squash-merged
-- `draft` — file a GitHub issue labeled `draft`
-- `fix-pr` — address review comments, failing checks, and conflicts on one PR
+- `draft` — file an issue labeled `draft`
+- `fix-pr` — address review comments, failing checks, and conflicts on one PR or MR
+- `forge` — not invoked directly: which forge a repo is on, and the `gh` and `glab` commands the other skills need word for word
 - `grill-me` — stress-test a plan one decision frontier at a time, from [mattpocock/skills](https://github.com/mattpocock/skills)
 - `herdr` — control the Herdr terminal multiplexer, from [herdr.dev](https://herdr.dev/)
-- `implement` — implement one `agent:ready` GitHub issue and open a PR
+- `implement` — implement one `agent:ready` issue and open a PR or MR
 - `on-track` — end-of-day check of what landed on `main`
 - `refine` — refine a draft issue with `/grill-me`, then mark it `agent:ready`
 - `refine-fast` — refine a draft issue, deciding reversible calls without asking
 - `review-pr` — review the current branch or a pull request
 - `to-main` — commit the current work and push it to `main`
+
+## Forges
+
+The ticket skills work on GitHub and GitLab. They say what to do ("label the issue `agent:working`", "open the PR") and leave the command to the model. A repo is on GitHub when `origin`'s host is `github.com`, and on GitLab otherwise; a `Forge: github` or `Forge: gitlab` line in its `CLAUDE.md` overrides that. The commands whose wording matters, such as opening a PR with an explicit title, watching CI, or squash-merging, are in `skills/forge/forge-github.md` and `skills/forge/forge-gitlab.md`.
+
+On GitLab, deploys are not watched yet: every `agent` after-merge step goes to a human. The factory is GitHub-only for now; its forge calls go through per-operation dispatchers in `factory/lib.sh` (`forge_issue_view`, `forge_pr_list`, …), and any other host fails with a clear error.
 
 ## Claude Code skills
 
