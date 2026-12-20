@@ -310,8 +310,14 @@ _glab_api() {
 }
 
 # _glab_pages <key> <endpoint>: every page of a list, as one JSON array.
+# Fails when glab does, or when any page is not an array: glab prints an
+# HTTP error's body ({"message": ...}), which must not read as an item.
+# No `|| return` on the call: under the tick's errexit its ERR trap then
+# names the glab command that failed, and elsewhere the empty body fails jq.
 _glab_pages() {
-  _glab_api "$1" "$2" --paginate | jq -sc 'map(if type == "array" then . else [.] end) | add // []'
+  local body
+  body=$(_glab_api "$1" "$2" --paginate)
+  jq -sce 'if length > 0 and all(.[]; type == "array") then add else error("not a list: \(.)") end' <<<"$body"
 }
 
 # glab_current_user <host>: the logged-in username.
@@ -328,10 +334,14 @@ glab_search_issues() {
 # glab_issue_list <key> <json fields> <label>...: open issues on any of the
 # labels, one query per label (labels= ANDs), merged.
 glab_issue_list() {
-  local key=$1 fields=$2 label all='[]'
+  local key=$1 fields=$2 label page all='[]'
   shift 2
+  # Each page into a variable first: a failure inside a substitution that
+  # is only an argument would be lost, and an outage would read as no issues.
   for label in "$@"; do
-    all=$(printf '%s\n%s\n' "$all" "$(_glab_pages "$key" "issues?state=opened&per_page=100&labels=$(_uri "$label")")" | jq -sc add)
+    page=$(_glab_pages "$key" "issues?state=opened&per_page=100&labels=$(_uri "$label")")
+    [[ -n "$page" ]] || { log "error: $key: listing open $label issues failed"; return 1; }
+    all=$(jq -c --argjson p "$page" '. + $p' <<<"$all")
   done
   jq -c --arg path "$(repo_path "$key")" --arg f "$fields" \
     "$JQ_GITLAB"' map(gl_issue($path)) | unique_by(.number) | map(only($f))' <<<"$all"

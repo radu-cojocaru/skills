@@ -150,15 +150,17 @@ with_keys() {
 }
 
 # gitlab_issues <label>...: open issues on any of the labels in every set-up
-# GitLab project, keyed. [] when GitLab is off, with no glab call.
+# GitLab project, keyed. [] when GitLab is off, with no glab call. A failed
+# call fails the tick, as a failed gh search does: an outage must not read
+# as nothing in flight.
 gitlab_issues() {
-  local project out='[]'
+  local project found out='[]'
   while IFS= read -r project; do
     [[ -z "$project" ]] && continue
-    out=$(printf '%s\n%s\n' "$out" "$(forge_issue_list "$project" repository,number,title,labels,createdAt,url "$@" \
-            | jq -c --arg k "$project" 'map(. + {repo_key: $k})' | with_keys)" | jq -sc add)
+    found=$(forge_issue_list "$project" repository,number,title,labels,createdAt,url "$@")
+    out=$(jq -c --arg k "$project" --argjson f "$found" '. + ($f | map(. + {repo_key: $k}))' <<<"$out")
   done < <(gitlab_projects)
-  echo "$out"
+  with_keys <<<"$out"
 }
 
 # issue_url <repo key> <n>: the url gh gave for an in-flight issue, else built.
@@ -306,8 +308,10 @@ record_step() {
 # GitHub: one search across the owner's repos. GitLab: each set-up project.
 find_work() {
   local raw excluded
+  local gitlab
   raw=$(forge_search_issues "$OWNER_KEY" agent:ready repository,number,title,labels,createdAt,url | with_keys)
-  raw=$(jq -c --argjson gl "$(gitlab_issues agent:ready)" '. + $gl' <<<"$raw")
+  gitlab=$(gitlab_issues agent:ready)
+  raw=$(jq -c --argjson gl "$gitlab" '. + $gl' <<<"$raw")
   excluded=$(printf '%s\n' $EXCLUDE_REPOS | jq -R . | jq -sc .)
   READY=$(jq -c --argjson ex "$excluded" '[.[] | select(.repository.name as $r | $ex | index($r) | not)]' <<<"$raw")
 }
@@ -329,10 +333,16 @@ launched_already() {
 
 # True when the repo has an open ticket on agent:working, agent:review or
 # agent:done. Asked of the repo directly: search results trail label changes.
+# A failed forge call counts as in flight: callers run it as an `if`
+# condition, where errexit is off, and "nothing in flight" would let cleanup
+# work under a ticket mid-merge.
 in_flight() {
   local full=$1 hits
-  hits=$(forge_issue_list "$full" number agent:working agent:review agent:done \
-           | jq -r '.[].number' | tr '\n' ' ')
+  if ! hits=$(forge_issue_list "$full" number agent:working agent:review agent:done \
+           | jq -r '.[].number' | tr '\n' ' '); then
+    IN_FLIGHT_TICKETS="unknown, the forge call failed "
+    return 0
+  fi
   IN_FLIGHT_TICKETS=$hits
   [[ -n "$hits" ]]
 }

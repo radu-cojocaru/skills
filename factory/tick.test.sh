@@ -106,6 +106,16 @@ run() {
 )
 echo "tick, GitLab on: ok"
 
+# ------------------------------- a GitLab outage fails the tick, as on GitHub
+(
+  tmp=$(scratch); trap 'rm -rf "$tmp"' EXIT
+  printf '#!/usr/bin/env bash\necho "glab|$*" >>"$CALLS"\nexit 1\n' >"$tmp/bin/glab"
+  if out=$(GITLAB_HOST=gitlab.example.com run "$tmp" --dry-run); then fail "the tick went on through a GitLab outage:
+$out"; fi
+  hasnt "$out" "would launch" "nothing is launched through an outage"
+)
+echo "tick, GitLab outage: ok"
+
 # --------------------------------------------- GitLab off: no glab at all
 (
   tmp=$(scratch); trap 'rm -rf "$tmp"' EXIT

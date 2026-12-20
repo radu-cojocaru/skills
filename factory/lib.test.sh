@@ -235,7 +235,8 @@ FX=$SRC/fixtures/gitlab
 ep=$4
 while IFS=$'\t' read -r glob file; do
   # shellcheck disable=SC2053
-  if [[ "$ep" == $glob ]]; then cat "$FX/$file"; exit 0; fi
+  [[ "$file" == /* ]] || file=$FX/$file
+  if [[ "$ep" == $glob ]]; then cat "$file"; exit 0; fi
 done <"$ROUTES"
 echo "fake glab: no route for $ep" >&2
 exit 1
@@ -318,6 +319,14 @@ lines" "issue_comment"
   : >"$CALLS"
   forge_clone $K /srv/repos/x
   eq "$(cat "$CALLS")" "repo|clone|$K|/srv/repos/x|--|-q" "clone"
+
+  # A failed call fails the list, never reads as fewer issues: an HTTP
+  # error body (glab prints it) and no body at all (a network error).
+  echo '{"message":"403 Forbidden"}' >"$tmp/forbidden.json"
+  printf '%s\t%s\n' "$P/issues?*labels=agent%3Adone" "$tmp/forbidden.json" >"$ROUTES.err"
+  cat "$ROUTES" >>"$ROUTES.err"
+  if out=$(ROUTES=$ROUTES.err forge_issue_list $K number agent:working agent:done 2>/dev/null); then fail "an HTTP error body read as a list: '$out'"; fi
+  if out=$(forge_issue_list $K number agent:failed 2>/dev/null); then fail "no body read as a list: '$out'"; fi
 
   # No instance-wide search, ever.
   : >"$CALLS"
