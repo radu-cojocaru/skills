@@ -1,0 +1,3 @@
+{"id": 210, "iid": 10, "project_id": 42, "title": "Add the export", "description": "Closes #5\n\nMore.", "state": "opened",
+ "source_branch": "issue-5-export", "target_branch": "main", "labels": ["no-automerge"],
+ "web_url": "https://gitlab.example.com/group/sub/app/-/merge_requests/10"}

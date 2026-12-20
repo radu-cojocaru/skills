@@ -1,6 +1,6 @@
 ---
 name: ship-status
-description: One table of every running ship agent, claimed ticket and open PR or MR, across every private repo of the owner on GitHub and GitLab. Use when the user asks for status, or what is running.
+description: One table of every running ship agent, claimed ticket and open PR or MR, across every private repo of the owner on GitHub and every set-up project on GitLab. Use when the user asks for status, or what is running.
 disable-model-invocation: true
 ---
 
@@ -9,8 +9,9 @@ Answer one question: what is in flight right now, and what needs me?
 Read-only. Never claim a ticket, launch an agent, or push.
 
 Works from any directory, repo or not. It covers every private repo of the
-owner, not just the current one. It does not read the factory's state in
-`factory/.local/`: the forges and the daemon are the only sources.
+owner on GitHub and every set-up project on GitLab, not just the current
+one. The forges and the daemon are the sources; the factory's state is read
+for one thing only, which GitLab projects to look at.
 
 ## Gather
 
@@ -25,9 +26,19 @@ These are independent, so run them together:
 - `claude agents --json --all`.
 - Per forge, the open issues on each of `agent:working`, `agent:review`,
   `agent:done` and `agent:failed`: on GitHub in the logged-in owner's
-  private, unarchived repos; on GitLab in the projects you are a member of.
+  private, unarchived repos; on GitLab in the set-up projects (below).
   Take repo, number, title, labels, last update and URL.
 - Per forge, the open PRs in the same repos.
+
+**Which GitLab projects.** The factory's set-up projects, never an
+instance-wide search: a shared instance has other people on the same labels.
+Read `GITLAB_HOST` from `~/skills-factory/factory/.local/config.env`; the
+projects are the files under
+`~/skills-factory/factory/.local/state/setup/<GITLAB_HOST>/`, each one's
+path below that folder being the project's full path. If `GITLAB_HOST` is
+empty, GitLab is off: leave it out and say nothing. If the config or that
+folder cannot be read, say under the table that GitLab is not covered, and
+why.
 
 Label filters AND together on both forges, so one search with all four
 labels finds only tickets carrying every one of them, which is none. Search

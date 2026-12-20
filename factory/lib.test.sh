@@ -78,7 +78,7 @@ EOF
   eq "$(jq -c . "$S/orphans.json")" '["github.com/owner/web#9"]' "orphans.json"
   eq "$(jq -c 'keys' "$S/snapshot.json")" '["github.com/owner/app#5"]' "snapshot.json"
   eq "$(cd "$S/alerted" && ls | sort | paste -sd' ')" \
-    'error:2026-10-21T10:32:17Z error:tick failed:github.com__owner__app#5 needs_setup:github.com__owner__new' "alerted/"
+    'error:2026-10-21T10:32:17Z error:tick failed:github.com%2Fowner%2Fapp#5 needs_setup:github.com%2Fowner%2Fnew' "alerted/"
   eq "$(cat "$S/events.jsonl")" "$events_before" "events.jsonl is left as written"
 
   # Again: nothing changes, not even a file's mtime.
@@ -152,6 +152,8 @@ GH
   eq "$(forge_search_issues github.com/owner agent:ready number,url)" \
     'search|issues|--owner|owner|--label|agent:ready|--state|open|--visibility|private|--archived=false|--json|number,url|--limit|200' "search_issues"
   eq "$(forge_pr_view github.com/owner/app 7 comments)" 'pr|view|7|--repo|owner/app|--json|comments' "pr_view"
+  eq "$(forge_issue_list github.com/owner/app number agent:working agent:review agent:done)" \
+    'issue|list|--repo|owner/app|--state|open|--search|label:"agent:working","agent:review","agent:done"|--json|number|--limit|50' "issue_list ORs its labels"
 
   # Edits and comments print nothing, as the inline gh calls did.
   : >"$CALLS"
@@ -166,14 +168,177 @@ lines')" "" "issue_comment is quiet"
   eq "$(cat "$CALLS")" 'issue|comment|5|--repo|owner/app|--body|two
 lines' "issue_comment"
 
-  # Any host but github.com fails clearly, with exit 2, and never reaches gh.
+  # With GITLAB_HOST empty, any host but github.com fails clearly, with exit
+  # 2, and reaches neither gh nor glab.
+  cp "$tmp/bin/gh" "$tmp/bin/glab"
   : >"$CALLS"
-  for op in forge_issue_view forge_search_issues forge_issue_edit_labels forge_issue_comment forge_pr_list forge_clone; do
+  for op in forge_issue_view forge_search_issues forge_issue_list forge_issue_edit_labels forge_issue_comment forge_pr_list forge_label_create forge_clone; do
     if out=$($op gitlab.example.com/group/sub/project 5 x 2>&1); then fail "$op on gitlab: expected an error"; fi
-    [[ "$out" == *"gitlab.example.com"*"only GitHub is supported so far"* ]] || fail "$op on gitlab: unclear error '$out'"
+    [[ "$out" == *"gitlab.example.com"*"GitLab is off"* ]] || fail "$op on gitlab: unclear error '$out'"
   done
-  eq "$(cat "$CALLS")" "" "gh is never called for another host"
+  eq "$(cat "$CALLS")" "" "no CLI is called for GitLab while it is off"
+  eq "$(gitlab_projects)" "" "no GitLab projects while it is off"
+  # On, it serves its own host only.
+  GITLAB_HOST=gitlab.example.com
+  eq "$(forge_backend gitlab.example.com/group/sub/project)" glab "backend for GITLAB_HOST"
+  if out=$(forge_issue_view gitlab.other.example/g/p 5 state 2>&1); then fail "another GitLab host: expected an error"; fi
+  [[ "$out" == *"gitlab.other.example"*"not github.com or GITLAB_HOST"* ]] || fail "another host: unclear error '$out'"
+  eq "$(cat "$CALLS")" "" "nothing is called for a host that is neither"
+  GITLAB_HOST=
   set +e; forge_issue_view gitlab.example.com/g/p 5 state >/dev/null 2>&1; code=$?; set -e
   eq "$code" 2 "exit code for an unsupported host"
 )
 echo "forge dispatch: ok"
+
+# ----------------------------------------------------------- alert markers
+# A marker spells "/" as %2F, so a nested GitLab path and a GitHub repo
+# whose name holds "__" both decode back to their key.
+(
+  tmp=$(scratch); trap 'rm -rf "$tmp"' EXIT
+  export HOME=$tmp
+  source "$tmp/factory/lib.sh"
+  for key in "gitlab.example.com/group/sub/project#4" "github.com/owner/my__repo#5" "github.com/owner/app"; do
+    eq "$(marker_key "$(marker_name "$key")")" "$key" "marker round trip for $key"
+  done
+  alert "failed:gitlab.example.com/group/sub/project#4" "t" "m" 2>/dev/null
+  [[ -f "$STATE_DIR/alerted/failed:gitlab.example.com%2Fgroup%2Fsub%2Fproject#4" ]] || fail "alert marker for a nested path"
+  forget_run_alerts "gitlab.example.com/group/sub/project#4"
+  [[ ! -e "$STATE_DIR/alerted/failed:gitlab.example.com%2Fgroup%2Fsub%2Fproject#4" ]] || fail "forget_run_alerts for a nested path"
+
+  # Markers written with "__" move to %2F; a repo name's own "__" stays.
+  : >"$STATE_DIR/alerted/failed:github.com__owner__my__repo#5"
+  : >"$STATE_DIR/alerted/held:owner__app#6"
+  : >"$STATE_DIR/alerted/held:github.com%2Fowner%2Fdone#7"
+  migrate_state owner 2>/dev/null
+  eq "$(cd "$STATE_DIR/alerted" && ls | sort | paste -sd' ')" \
+    'failed:github.com%2Fowner%2Fmy__repo#5 held:github.com%2Fowner%2Fapp#6 held:github.com%2Fowner%2Fdone#7' "markers migrated to %2F"
+)
+echo "alert markers: ok"
+
+# ----------------------------------------------------------- GitLab backend
+# A fake glab logs its arguments joined by "|" to $CALLS and answers `glab
+# api` from GitLab-shaped fixtures: the first line of $ROUTES whose glob
+# matches the endpoint names the file ("?" in a glob matches any one
+# character, so the longer routes go first). Each glab_ function must print what
+# the gh_ function of the same op prints for the same ticket.
+SRC=$PWD
+FX=$SRC/fixtures/gitlab
+(
+  tmp=$(scratch); trap 'rm -rf "$tmp"' EXIT
+  export HOME=$tmp CALLS=$tmp/calls ROUTES=$tmp/routes FX GITLAB_HOST=gitlab.example.com
+  mkdir -p "$tmp/bin"
+  cat >"$tmp/bin/glab" <<'GLAB'
+#!/usr/bin/env bash
+(IFS='|'; echo "$*") >>"$CALLS"
+[[ "$1" == api ]] || exit 0
+[[ "$2" == --hostname ]] || { echo "glab api without --hostname" >&2; exit 1; }
+ep=$4
+while IFS=$'\t' read -r glob file; do
+  # shellcheck disable=SC2053
+  [[ "$file" == /* ]] || file=$FX/$file
+  if [[ "$ep" == $glob ]]; then cat "$file"; exit 0; fi
+done <"$ROUTES"
+echo "fake glab: no route for $ep" >&2
+exit 1
+GLAB
+  chmod +x "$tmp/bin/glab"
+  P='projects/group%2Fsub%2Fapp'
+  printf '%s\t%s\n' \
+    "$P/issues/5/notes?*" notes.json \
+    "$P/issues/4/closed_by?*" closed-by.json \
+    "$P/issues/5" issue-5.json \
+    "$P/issues/4" issue-4-closed.json \
+    "$P/issues?*labels=agent%3Aready" issues-ready.json \
+    "$P/issues?*labels=agent%3Aworking" issues-working.json \
+    "$P/issues?*labels=agent%3Areview" issues-working.json \
+    "$P/merge_requests/10/notes?*" notes.json \
+    "$P/merge_requests/10" mr-10.json \
+    "$P/merge_requests?*" mrs.json \
+    "$P/labels?*" labels.json \
+    "$P/labels" labels.json \
+    "user" user.json >"$ROUTES"
+  source "$tmp/factory/lib.sh"
+  PATH="$tmp/bin:$PATH"
+  K=gitlab.example.com/group/sub/app
+  same() { eq "$(jq -cS . <<<"$1")" "$(jq -cS . <<<"$2")" "$3"; }
+
+  eq "$(glab_current_user gitlab.example.com)" dev "current_user"
+
+  # Search shape (what gh search issues prints), one query per label, an
+  # issue under two labels once, oldest number first.
+  same "$(forge_issue_list $K repository,number,title,labels,createdAt,url agent:working agent:review agent:ready)" '[
+    {"repository":{"name":"app","nameWithOwner":"group/sub/app"},"number":5,"title":"Add the export","labels":[{"name":"agent:working"},{"name":"model:opus"}],"createdAt":"2026-12-01T10:00:00.000Z","url":"https://gitlab.example.com/group/sub/app/-/issues/5"},
+    {"repository":{"name":"app","nameWithOwner":"group/sub/app"},"number":6,"title":"Older ready","labels":[{"name":"agent:ready"},{"name":"model:opus"}],"createdAt":"2026-12-04T10:00:00.000Z","url":"https://gitlab.example.com/group/sub/app/-/issues/6"},
+    {"repository":{"name":"app","nameWithOwner":"group/sub/app"},"number":7,"title":"Newer ready","labels":[{"name":"agent:ready"}],"createdAt":"2026-12-05T10:00:00.000Z","url":"https://gitlab.example.com/group/sub/app/-/issues/7"}]' "issue_list"
+  same "$(forge_issue_list $K number agent:working)" '[{"number":5}]' "issue_list, number only"
+  eq "$(grep -c 'issues?' "$CALLS")" 4 "one query per label"
+
+  same "$(forge_issue_view $K 5 state,labels)" '{"state":"OPEN","labels":[{"name":"agent:working"},{"name":"model:opus"}]}' "issue_view state,labels"
+  eq "$(forge_issue_view $K 5 comments '.comments[-1].body // ""')" "Run stopped: tests failed.
+Details below." "issue_view last comment skips system notes"
+  : >"$CALLS"
+  same "$(forge_issue_view $K 4 state,stateReason,title,url,closedByPullRequestsReferences)" '{
+    "state":"CLOSED","stateReason":null,"title":"Fix the import","url":"https://gitlab.example.com/group/sub/app/-/issues/4",
+    "closedByPullRequestsReferences":[
+      {"number":8,"url":"https://gitlab.example.com/group/sub/app/-/merge_requests/8","merged":false},
+      {"number":9,"url":"https://gitlab.example.com/group/sub/app/-/merge_requests/9","merged":true}]}' "issue_view closed, with closers"
+  eq "$(cut -d'|' -f4 "$CALLS" | paste -sd' ')" "projects/group%2Fsub%2Fapp/issues/4 projects/group%2Fsub%2Fapp/issues/4/closed_by?per_page=100" "issue_view asks for closers only when named"
+
+  # The issue view feeds record.mjs, which must read the merged MR.
+  look=$(forge_issue_view $K 4 state,stateReason,labels,closedByPullRequestsReferences)
+  eq "$(jq -nc --argjson look "$look" --arg k "$K#4" \
+          '{now: "2026-12-20T00:00:00Z", snapshot: {($k): {labels: ["agent:done"], title: "Fix the import", url: "u"}}, issues: [], prs: {}, lookups: {($k): $look}, launches: [], live: []}' \
+        | node "$SRC/record.mjs" | jq -c '.events[0] | [.type, .pr.number]')" '["merged",9]' "record.mjs reads a merged GitLab issue"
+
+  prs=$(forge_pr_list $K)
+  same "$prs" '[{"number":10,"title":"Add the export","body":"Closes #5\n\nMore.","url":"https://gitlab.example.com/group/sub/app/-/merge_requests/10","headRefName":"issue-5-export"}]' "pr_list"
+  # The path goes second: record.mjs runs its main when argv[1] names it.
+  eq "$(node -e 'import(process.argv[2]).then(m => process.stdout.write(String(m.prFor(JSON.parse(process.argv[1]), 5).number)))' "$prs" "$SRC/record.mjs" </dev/null)" 10 "record.mjs finds the MR for #5"
+  same "$(forge_pr_view $K 10 state,headRefName,labels)" '{"state":"OPEN","headRefName":"issue-5-export","labels":[{"name":"no-automerge"}]}' "pr_view"
+  eq "$(forge_pr_view $K 10 comments '[.comments[].body | select(test("stopped"; "i"))] | last // ""')" "Run stopped: tests failed.
+Details below." "pr_view comments"
+
+  eq "$(forge_label_list $K | paste -sd' ')" "agent:ready draft" "label_list, group labels included"
+
+  # Writes print nothing; each is one call.
+  : >"$CALLS"
+  eq "$(forge_issue_edit_labels $K 5 agent:failed agent:working agent:review)" "" "issue_edit_labels is quiet"
+  eq "$(cat "$CALLS")" "api|--hostname|gitlab.example.com|$P/issues/5|-X|PUT|-f|add_labels=agent:failed|-f|remove_labels=agent:working,agent:review" "issue_edit_labels"
+  : >"$CALLS"
+  forge_issue_edit_labels $K 5 agent:working
+  eq "$(cat "$CALLS")" "api|--hostname|gitlab.example.com|$P/issues/5|-X|PUT|-f|add_labels=agent:working" "issue_edit_labels, nothing to remove"
+  : >"$CALLS"
+  printf '%s\t%s\n' "$P/issues/5/notes" notes.json "$P/labels" labels.json >>"$ROUTES"
+  eq "$(forge_issue_comment $K 5 'two
+lines')" "" "issue_comment is quiet"
+  eq "$(cat "$CALLS")" "api|--hostname|gitlab.example.com|$P/issues/5/notes|-X|POST|-f|body=two
+lines" "issue_comment"
+  : >"$CALLS"
+  forge_label_create $K agent:ready
+  eq "$(cat "$CALLS")" "api|--hostname|gitlab.example.com|$P/labels|-X|POST|-f|name=agent:ready|-f|color=#428BCA" "label_create"
+  : >"$CALLS"
+  forge_clone $K /srv/repos/x
+  eq "$(cat "$CALLS")" "repo|clone|$K|/srv/repos/x|--|-q" "clone"
+
+  # A failed call fails the list, never reads as fewer issues: an HTTP
+  # error body (glab prints it) and no body at all (a network error).
+  echo '{"message":"403 Forbidden"}' >"$tmp/forbidden.json"
+  printf '%s\t%s\n' "$P/issues?*labels=agent%3Adone" "$tmp/forbidden.json" >"$ROUTES.err"
+  cat "$ROUTES" >>"$ROUTES.err"
+  if out=$(ROUTES=$ROUTES.err forge_issue_list $K number agent:working agent:done 2>/dev/null); then fail "an HTTP error body read as a list: '$out'"; fi
+  if out=$(forge_issue_list $K number agent:failed 2>/dev/null); then fail "no body read as a list: '$out'"; fi
+
+  # No instance-wide search, ever.
+  : >"$CALLS"
+  if forge_search_issues gitlab.example.com/dev agent:ready number 2>/dev/null; then fail "search_issues on GitLab: expected an error"; fi
+  eq "$(cat "$CALLS")" "" "search_issues never calls glab"
+
+  # The set-up projects: every marker under setup/<GITLAB_HOST>/, nested
+  # paths whole; another host's markers are not GitLab's.
+  mkdir -p "$STATE_DIR/setup/gitlab.example.com/group/sub" "$STATE_DIR/setup/gitlab.example.com/top" "$STATE_DIR/setup/github.com/owner"
+  : >"$STATE_DIR/setup/gitlab.example.com/group/sub/app"
+  : >"$STATE_DIR/setup/gitlab.example.com/top/app"
+  : >"$STATE_DIR/setup/github.com/owner/app"
+  eq "$(gitlab_projects | paste -sd' ')" "gitlab.example.com/group/sub/app gitlab.example.com/top/app" "gitlab_projects"
+)
+echo "GitLab backend: ok"

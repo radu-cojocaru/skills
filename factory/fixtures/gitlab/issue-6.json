@@ -1,0 +1,15 @@
+{
+  "id": 106,
+  "iid": 6,
+  "project_id": 42,
+  "title": "Older ready",
+  "description": "x",
+  "state": "opened",
+  "labels": [
+    "agent:ready",
+    "model:opus"
+  ],
+  "created_at": "2026-12-04T10:00:00.000Z",
+  "updated_at": "2026-12-04T10:00:00.000Z",
+  "web_url": "https://gitlab.example.com/group/sub/app/-/issues/6"
+}

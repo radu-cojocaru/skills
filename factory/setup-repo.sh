@@ -1,31 +1,51 @@
 #!/usr/bin/env bash
-# setup-repo.sh <owner/repo>: prepare one repo for the factory. Idempotent.
-# Clones it, creates missing labels, notes a CLAUDE.md without a Shipping
-# section, checks the clone is trusted, and writes the marker
-# state/setup/github.com/<owner>/<repo> only when everything the tick needs
-# is in place. Never writes ~/.claude.json. GitHub only for now: a
-# <host>/<path> argument is refused.
+# setup-repo.sh <owner/repo> | <host>/<full-path>: prepare one repo for the
+# factory. Idempotent. Clones it, creates missing labels, notes a CLAUDE.md
+# without a Shipping section, checks the clone is trusted, and writes the
+# marker state/setup/<host>/<full-path> only when everything the tick needs
+# is in place. Never writes ~/.claude.json.
+#
+# GitHub: <owner/repo> (or github.com/<owner>/<repo>). GitLab: the project
+# on GITLAB_HOST as <host>/<group>/.../<project>. On GitLab the marker is
+# what puts the project in front of the tick: it lists set-up projects only.
 
 source "$(dirname "$0")/lib.sh"
-require_tools gh git jq
+require_tools git jq
 
 if [[ $# -ne 1 || "$1" != */* ]]; then
-  echo "usage: $0 <owner/repo>" >&2
-  exit 1
-fi
-# owner/repo has exactly two segments and no dot in the owner; anything else
-# names a host (gitlab.example.com/group/project, github.com/owner/repo).
-if [[ "$(normalize_key "$1")" == "$1" ]]; then
-  echo "error: $1 looks like <host>/<path>. Only GitHub repos, given as <owner/repo>, can be set up so far." >&2
+  echo "usage: $0 <owner/repo> | <host>/<full-path>" >&2
   exit 1
 fi
 
-FULL=$1
-KEY=$(normalize_key "$FULL")
-REPO=${FULL#*/}
+# owner/repo has exactly two segments and no dot in the owner; anything else
+# names a host (gitlab.example.com/group/project, github.com/owner/repo).
+KEY=$(normalize_key "${1%/}")
+HOST=$(repo_host "$KEY")
+if [[ "$HOST" == github.com ]]; then
+  require_tools gh
+elif [[ -z "$GITLAB_HOST" ]]; then
+  echo "error: $HOST is not github.com, and GitLab is off. Set GITLAB_HOST=$HOST in $CONFIG and run glab auth login --hostname $HOST." >&2
+  exit 1
+elif [[ "$HOST" != "$GITLAB_HOST" ]]; then
+  echo "error: $HOST is neither github.com nor GITLAB_HOST ($GITLAB_HOST)." >&2
+  exit 1
+else
+  require_tools glab
+  if ! glab auth status --hostname "$HOST" >/dev/null 2>&1; then
+    echo "error: glab is not logged in to $HOST. Run: glab auth login --hostname $HOST" >&2
+    exit 1
+  fi
+fi
+if [[ "$(repo_path "$KEY")" != */* ]]; then
+  echo "error: $1: give the whole path, <owner/repo> or <host>/<group>/<project>." >&2
+  exit 1
+fi
+
 CLONE=$(clone_dir "$KEY")
 MARKER="$STATE_DIR/setup/$KEY"
-OLD_MARKER="$STATE_DIR/setup/$REPO"   # before keys had hosts; the tick migrates it
+# Before keys had hosts a GitHub marker was setup/<repo>; the tick migrates it.
+OLD_MARKER=""
+[[ "$HOST" == github.com ]] && OLD_MARKER="$STATE_DIR/setup/${KEY##*/}"
 ok=true
 
 LABELS=(draft agent:ready agent:working agent:review agent:implemented agent:done agent:failed no-automerge model:opus model:fable human)
@@ -34,6 +54,7 @@ LABELS=(draft agent:ready agent:working agent:review agent:implemented agent:don
 if [[ -d "$CLONE/.git" ]]; then
   echo "clone:   found    $CLONE"
 else
+  mkdir -p "$(dirname "$CLONE")"
   forge_clone "$KEY" "$CLONE"
   echo "clone:   created  $CLONE"
 fi
@@ -41,14 +62,26 @@ fi
 # 2. Labels.
 existing=$(forge_label_list "$KEY")
 printf '\n%-20s %s\n' LABEL STATUS
+labels_ok=true
 for label in "${LABELS[@]}"; do
   if grep -qxF "$label" <<<"$existing"; then
     printf '%-20s found\n' "$label"
-  else
-    forge_label_create "$KEY" "$label"
+  elif err=$(forge_label_create "$KEY" "$label" 2>&1); then
     printf '%-20s created\n' "$label"
+  else
+    printf '%-20s NOT CREATED  %s\n' "$label" "${err//$'\n'/ }"
+    labels_ok=false
   fi
 done
+if ! $labels_ok; then
+  ok=false
+  if [[ "$HOST" == github.com ]]; then
+    echo "labels:  MISSING  some labels could not be created; create them, or get write access, and run this script again."
+  else
+    echo "labels:  MISSING  creating project labels on GitLab needs the Maintainer role. Ask a"
+    echo "         Maintainer to run this script, or to add the labels (here or on a group above), then run it again."
+  fi
+fi
 echo
 
 # 3. CLAUDE.md Shipping section (a note; never blocks setup). Ship groups is
@@ -90,7 +123,7 @@ if $ok; then
 else
   rm -f "$MARKER"
   # Or the next tick would migrate it into the marker just removed.
-  [[ -f "$OLD_MARKER" ]] && rm -f "$OLD_MARKER"
+  [[ -n "$OLD_MARKER" && -f "$OLD_MARKER" ]] && rm -f "$OLD_MARKER"
   echo "marker:  not written"
   exit 1
 fi
