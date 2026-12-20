@@ -253,7 +253,10 @@ pre-merge backup if there is a migration, then merge.
 Before merging, label the ticket so a crash from here on reads as what it is:
 add `agent:done` and remove `agent:review`.
 
-If a gate fails, do not merge. Comment on the PR which gate failed and why,
+If a gate fails, do not merge. Still add `agent:done` and remove
+`agent:review`: the factory reads `agent:done` with an open PR as held,
+waiting for a human. Left on `agent:review`, the run reads as dead and gets
+resumed, then marked `agent:failed`. Comment on the PR which gate failed and why,
 hand every after-merge step to a human as `after-merge.md` says, and go to
 the report.
 The PR stays open for the user to merge by hand. This is a normal outcome, not
