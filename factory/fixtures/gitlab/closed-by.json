@@ -1,0 +1,4 @@
+[{"id": 208, "iid": 8, "project_id": 42, "title": "First try", "state": "closed", "source_branch": "issue-4-a",
+  "web_url": "https://gitlab.example.com/group/sub/app/-/merge_requests/8"},
+ {"id": 209, "iid": 9, "project_id": 42, "title": "Fix the import", "state": "merged", "source_branch": "issue-4-b",
+  "web_url": "https://gitlab.example.com/group/sub/app/-/merge_requests/9"}]

@@ -118,16 +118,21 @@ and the deploy is reported unverified.
 
 ## Across projects
 
-glab has no cross-project search; use the REST API through `glab api`
-(`--paginate` for every page):
+glab has no cross-project search, and an instance-wide one (`issues?scope=all`)
+would pick up other people's tickets on a shared instance, which use the same
+labels. Ask each project by name instead, through `glab api` against the REST
+API (`--paginate` for every page). The project id is its full path,
+URL-encoded (`group%2Fsub%2Fproject`):
 
 - Which hosts: `glab auth status` lists the hosts you are logged in to.
 - The logged-in user: `glab api --hostname <host> user` (`.username`).
-- Open issues on a label, in every project you can see:
-  `glab api --hostname <host> --paginate "issues?scope=all&state=opened&labels=<label>"`.
-  `labels=a,b` ANDs, so ask once per label. Keep the issues of projects you
-  are a member of: `glab api --hostname <host> --paginate "projects?membership=true&simple=true"`.
-- Open MRs you opened (the ship runs open them as you):
-  `glab api --hostname <host> --paginate "merge_requests?scope=created_by_me&state=opened"`.
+- Open issues on a label in one project:
+  `glab api --hostname <host> --paginate "projects/<id>/issues?state=opened&labels=<label>"`.
+  `labels=a,b` ANDs, so ask once per label.
+- Open MRs in one project:
+  `glab api --hostname <host> --paginate "projects/<id>/merge_requests?state=opened"`.
   Each has `iid`, `source_branch`, `references.full` and `web_url`; CI and
   merge state come from `glab mr view <iid> -R <project URL> -F json`.
+
+Which projects is the caller's to say: the factory lists the ones
+`setup-repo.sh` has set up, under `state/setup/<host>/`.

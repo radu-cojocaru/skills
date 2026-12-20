@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The factory tick, run by cron every 5 minutes:
-#   find agent:ready tickets across the owner's private repos, and for each
+#   find agent:ready tickets across the owner's private GitHub repos and the
+#   set-up projects on GITLAB_HOST, and for each
 #   set-up repo with nothing in flight launch one `/ship-bg` run on its oldest
 #   ready ticket, behind the usage gate.
 #
@@ -13,6 +14,8 @@
 
 source "$(dirname "$0")/lib.sh"
 require_tools claude gh node jq flock curl
+# glab only with GitLab on: with GITLAB_HOST empty the tick never calls it.
+[[ -n "$GITLAB_HOST" ]] && require_tools glab
 
 DRY_RUN=false
 CLEANUP=false
@@ -43,7 +46,7 @@ LAUNCH_GRACE_SECS=600
 # Filled in by the steps below.
 OWNER_LOGIN=""
 OWNER_KEY=""        # github.com/<owner>: what the cross-repo search takes
-READY="[]"          # search result, minus EXCLUDE_REPOS
+READY="[]"          # GitHub search plus set-up GitLab projects, minus EXCLUDE_REPOS
 AGENTS="[]"         # claude agents --json --all
 GATE=""             # usage.jq output, once checked
 CANDIDATES="[]"     # [{repo, issue, title, url, model, clone}], repo = the repo key
@@ -139,10 +142,23 @@ event() {
   append_event "$json"
 }
 
-# with_keys: stdin, a search result; each issue gains repo_key
-# (github.com/<owner>/<repo>) and key (<repo_key>#<n>).
+# with_keys: stdin, a list of issues; each gains repo_key and key
+# (<repo_key>#<n>). Without a repo_key (a GitHub search result) it is
+# github.com/<owner>/<repo>; gitlab_issues sets its own.
 with_keys() {
-  jq -c 'map(. + {repo_key: "github.com/\(.repository.nameWithOwner)"} | . + {key: "\(.repo_key)#\(.number)"})'
+  jq -c 'map(. + {repo_key: (.repo_key // "github.com/\(.repository.nameWithOwner)")} | . + {key: "\(.repo_key)#\(.number)"})'
+}
+
+# gitlab_issues <label>...: open issues on any of the labels in every set-up
+# GitLab project, keyed. [] when GitLab is off, with no glab call.
+gitlab_issues() {
+  local project out='[]'
+  while IFS= read -r project; do
+    [[ -z "$project" ]] && continue
+    out=$(printf '%s\n%s\n' "$out" "$(forge_issue_list "$project" repository,number,title,labels,createdAt,url "$@" \
+            | jq -c --arg k "$project" 'map(. + {repo_key: $k})' | with_keys)" | jq -sc add)
+  done < <(gitlab_projects)
+  echo "$out"
 }
 
 # issue_url <repo key> <n>: the url gh gave for an in-flight issue, else built.
@@ -187,6 +203,8 @@ record_step() {
     found=$(forge_search_issues "$OWNER_KEY" "$label" repository,number,title,labels,url)
     issues=$(jq -c --argjson f "$(with_keys <<<"$found")" '. + $f | unique_by(.key)' <<<"$issues")
   done
+  found=$(gitlab_issues agent:working agent:review agent:done agent:failed)
+  issues=$(jq -c --argjson f "$found" '. + $f | unique_by(.key)' <<<"$issues")
   IN_FLIGHT_COUNT=$(jq 'length' <<<"$issues")
 
   # Open PRs per repo that has an in-flight ticket, asked of the repo
@@ -285,11 +303,13 @@ record_step() {
 
 # -------------------------------------------------------------- find work
 
+# GitHub: one search across the owner's repos. GitLab: each set-up project.
 find_work() {
   local raw excluded
-  raw=$(forge_search_issues "$OWNER_KEY" agent:ready repository,number,title,labels,createdAt,url)
+  raw=$(forge_search_issues "$OWNER_KEY" agent:ready repository,number,title,labels,createdAt,url | with_keys)
+  raw=$(jq -c --argjson gl "$(gitlab_issues agent:ready)" '. + $gl' <<<"$raw")
   excluded=$(printf '%s\n' $EXCLUDE_REPOS | jq -R . | jq -sc .)
-  READY=$(jq -c --argjson ex "$excluded" '[.[] | select(.repository.name as $r | $ex | index($r) | not)]' <<<"$raw" | with_keys)
+  READY=$(jq -c --argjson ex "$excluded" '[.[] | select(.repository.name as $r | $ex | index($r) | not)]' <<<"$raw")
 }
 
 # True when launches.json has a launch in <repo key> whose session is still
@@ -311,7 +331,7 @@ launched_already() {
 # agent:done. Asked of the repo directly: search results trail label changes.
 in_flight() {
   local full=$1 hits
-  hits=$(forge_issue_list "$full" 'label:"agent:working","agent:review","agent:done"' number \
+  hits=$(forge_issue_list "$full" number agent:working agent:review agent:done \
            | jq -r '.[].number' | tr '\n' ' ')
   IN_FLIGHT_TICKETS=$hits
   [[ -n "$hits" ]]
@@ -344,12 +364,12 @@ pick_candidates() {
     say "$full: $count ready"
 
     if [[ ! -f "$STATE_DIR/setup/$full" ]] || ! repo_is_trusted "$clone"; then
-      say "  needs setup: run factory/setup-repo.sh $(repo_path "$full")"
-      if ! $DRY_RUN && [[ ! -e "$STATE_DIR/alerted/needs_setup:${full//\//__}" ]]; then
-        event needs_setup "repo=$full" "reason=run factory/setup-repo.sh $(repo_path "$full")"
+      say "  needs setup: run factory/setup-repo.sh $(setup_arg "$full")"
+      if ! $DRY_RUN && [[ ! -e "$STATE_DIR/alerted/$(marker_name "needs_setup:$full")" ]]; then
+        event needs_setup "repo=$full" "reason=run factory/setup-repo.sh $(setup_arg "$full")"
         alert "needs_setup:$full" "Repo needs setup: $full" \
           "Ready work in $full, but setup-repo.sh has not marked it set up (or the clone at $clone is not trusted)." \
-          "$(repo_url "$full")/issues?q=is%3Aopen+label%3Aagent%3Aready"
+          "$(ready_issues_url "$full")"
       fi
       continue
     fi
@@ -736,6 +756,10 @@ cleanup_step() {
   fi
   for full in "${repos[@]}"; do
     clone=$(clone_dir "$full")
+    if ! forge_backend "$full" >/dev/null 2>&1; then
+      say "cleanup: $full: skipped, its forge is off (GITLAB_HOST)"
+      continue
+    fi
     if [[ ! -d "$clone/.git" ]]; then
       say "cleanup: $full: no clone at $clone, skipped"
       continue
@@ -819,13 +843,12 @@ cleanup_step() {
             json_file_or "$ORPHANS" '[]' | jq -r '.[]'
             if [[ -d "$STATE_DIR/alerted" ]]; then
               # `|| true`: no ticket markers (only error:/needs_setup: ones) is not an error under pipefail.
-              # A marker spells each "/" of the key "__". Only the first two
-              # (after the host and the owner) are decoded: a GitHub repo
-              # name may itself hold "__".
-              find "$STATE_DIR/alerted" -type f -printf '%f\n' | sed -n 's/^[a-z_]*://p' | { grep '#' || true; } | sed 's|__|/|; s|__|/|'
+              # A marker spells each "/" of the key %2F (marker_name).
+              find "$STATE_DIR/alerted" -type f -printf '%f\n' | sed -n 's/^[a-z_]*://p' | { grep '#' || true; } | sed 's|%2F|/|g'
             fi; } | sort -u)
   for key in $keys; do
     full=${key%#*}; n=${key#*#}
+    forge_backend "$full" >/dev/null 2>&1 || continue
     state=$(forge_issue_view "$full" "$n" state .state 2>/dev/null || echo "")
     [[ "$state" == "CLOSED" ]] && closed=$(jq -c --arg k "$key" '. + [$k]' <<<"$closed")
   done
@@ -837,7 +860,7 @@ cleanup_step() {
   json_file_or "$RESUMES" '{}' | jq -c --argjson closed "$closed" 'with_entries(select(.key as $k | $closed | index($k) | not))' | write_atomic "$RESUMES"
   json_file_or "$ORPHANS" '[]' | jq -c --argjson closed "$closed" 'map(select(. as $k | $closed | index($k) | not))' | write_atomic "$ORPHANS"
   for key in $(jq -r '.[]' <<<"$closed"); do
-    rm -f "$STATE_DIR/alerted/"*":${key//\//__}"
+    rm -f "$STATE_DIR/alerted/"*":$(marker_name "$key")"
   done
   # 4. The page.
   render_dashboard

@@ -30,6 +30,9 @@ echo "transcript_path: ok"
 # Repo keys, clone_dir, the URL helpers and the state migration.
 bash factory/lib.test.sh
 
+# The tick against fake gh, glab and claude: GitHub and GitLab side by side.
+bash factory/tick.test.sh
+
 tests=(factory/*.test.mjs)
 if [[ -e "${tests[0]}" ]]; then
   node --test "${tests[@]}"

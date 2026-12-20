@@ -106,8 +106,11 @@ function issueLink(run) {
   return link(run.url, `#${run.issue}`);
 }
 
-function prLink(run) {
-  return run.pr ? link(run.pr.url, `PR #${run.pr.number}`) : "—";
+/** "PR #7" on GitHub; "MR !7" anywhere else, as GitLab writes it. */
+export function prLink(run) {
+  if (!run.pr) return "—";
+  const github = String(run.repo).startsWith("github.com/");
+  return link(run.pr.url, github ? `PR #${run.pr.number}` : `MR !${run.pr.number}`);
 }
 
 /** The repo's name: the last segment of its key. */

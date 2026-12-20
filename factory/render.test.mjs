@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildRuns, render, duration, relative, repoShort } from "./render.mjs";
+import { buildRuns, render, duration, relative, repoShort, prLink } from "./render.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const NOW = Date.parse("2026-10-15T12:30:00Z");
@@ -143,4 +143,12 @@ test("repoShort is the key's last path segment", () => {
   assert.equal(repoShort("github.com/owner/app"), "app");
   assert.equal(repoShort("gitlab.example.com/group/sub/project"), "project");
   assert.equal(repoShort("owner/app"), "app");
+});
+
+test("prLink: PR #n on GitHub, MR !n on GitLab, linked to the forge's url", () => {
+  const gh = prLink({ repo: "github.com/owner/app", pr: { number: 7, url: "https://github.com/owner/app/pull/7" } });
+  assert.equal(gh, '<a href="https://github.com/owner/app/pull/7">PR #7</a>');
+  const gl = prLink({ repo: "gitlab.example.com/group/sub/app", pr: { number: 7, url: "https://gitlab.example.com/group/sub/app/-/merge_requests/7" } });
+  assert.equal(gl, '<a href="https://gitlab.example.com/group/sub/app/-/merge_requests/7">MR !7</a>');
+  assert.equal(prLink({ repo: "github.com/owner/app" }), "—");
 });

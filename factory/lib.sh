@@ -33,6 +33,9 @@ fi
 : "${PUSHOVER_USER:=}"
 : "${STALE_MINUTES:=60}"
 : "${NODE_BIN_DIR:=$HOME/.local/share/fnm/aliases/default/bin}"
+# The one GitLab instance the factory ships from; empty turns GitLab off.
+# glab uses its own login for it (glab auth login --hostname <host>).
+: "${GITLAB_HOST:=}"
 
 # node comes from fnm, whose shell hook cron never runs; claude is in ~/.local/bin.
 # Prepended, not replaced: install.sh and setup-repo.sh run interactively,
@@ -135,11 +138,36 @@ ticket_url() {
   fi
 }
 
+# ready_issues_url <key>: the repo's open agent:ready issues, on its forge.
+ready_issues_url() {
+  if [[ "$(repo_host "$1")" == "github.com" ]]; then
+    echo "https://$1/issues?q=is%3Aopen+label%3Aagent%3Aready"
+  else
+    echo "https://$1/-/issues?state=opened&label_name%5B%5D=agent%3Aready"
+  fi
+}
+
+# setup_arg <key>: what setup-repo.sh takes for the repo: <owner>/<repo> on
+# GitHub, the whole key (<host>/<full-path>) anywhere else.
+setup_arg() {
+  if [[ "$(repo_host "$1")" == "github.com" ]]; then repo_path "$1"; else echo "$1"; fi
+}
+
+# gitlab_projects: the repo keys of the set-up GitLab projects, one per
+# line: every marker under state/setup/<GITLAB_HOST>/. The factory looks at
+# these projects and no others on GitLab; it never searches the instance,
+# where other people may use the same labels. Nothing when GitLab is off.
+gitlab_projects() {
+  [[ -n "$GITLAB_HOST" && -d "$STATE_DIR/setup/$GITLAB_HOST" ]] || return 0
+  find "$STATE_DIR/setup/$GITLAB_HOST" -type f -printf "$GITLAB_HOST/%P\n" | sort
+}
+
 # ------------------------------------------------------------------ forge
 #
 # Every call to a forge goes through a dispatcher, forge_<op> <key> ...,
-# which picks the backend from the key's host: github.com runs gh_<op>. Only
-# the GitHub backend exists so far; any other host fails with a clear error.
+# which picks the backend from the key's host: github.com runs gh_<op>,
+# GITLAB_HOST runs glab_<op>. Any other host, and GitLab while GITLAB_HOST is
+# empty, fails with a clear error and calls no CLI.
 # A key here is a repo key (<host>/<full-path>), or for the user and the
 # cross-repo search an owner key (<host>/<owner>). Every backend prints the
 # JSON its caller reads, in gh's shape.
@@ -149,13 +177,17 @@ ticket_url() {
 forge_backend() {
   local host
   host=$(repo_host "$1")
-  case "$host" in
-    github.com) echo gh ;;
-    *)
-      log "error: $host ($1): only GitHub is supported so far; GitLab support is not built yet"
-      return 2
-      ;;
-  esac
+  if [[ "$host" == github.com ]]; then
+    echo gh
+  elif [[ -n "$GITLAB_HOST" && "$host" == "$GITLAB_HOST" ]]; then
+    echo glab
+  elif [[ -z "$GITLAB_HOST" ]]; then
+    log "error: $host ($1): not github.com, and GitLab is off (GITLAB_HOST is empty in config.env)"
+    return 2
+  else
+    log "error: $host ($1): not github.com or GITLAB_HOST ($GITLAB_HOST)"
+    return 2
+  fi
 }
 
 # _forge <op> <key> [args...]: run <backend>_<op> <key> [args...].
@@ -195,9 +227,13 @@ gh_issue_view() {
   gh issue view "$2" --repo "$(repo_path "$1")" --json "$3" ${4:+-q "$4"}
 }
 
-# gh_issue_list <key> <search> <json fields>: open issues matching <search>.
+# gh_issue_list <key> <json fields> <label>...: open issues on any of the
+# labels. One search ORs comma-separated label values.
 gh_issue_list() {
-  gh issue list --repo "$(repo_path "$1")" --state open --search "$2" --json "$3" --limit 50
+  local key=$1 fields=$2 search
+  shift 2
+  search="label:$(printf '"%s",' "$@")"
+  gh issue list --repo "$(repo_path "$key")" --state open --search "${search%,}" --json "$fields" --limit 50
 }
 
 # gh_issue_edit_labels <key> <n> <add> [remove...]: add one label, remove the rest.
@@ -238,6 +274,137 @@ gh_clone() {
   gh repo clone "$(repo_path "$1")" "$2" -- -q
 }
 
+# --- GitLab backend, for GITLAB_HOST. Every call is `glab api` against the
+# REST API (glab's own subcommands do not promise stable JSON), with the
+# project's full path URL-encoded as its id, and every result is mapped to
+# the shape the gh_ function of the same op prints: number is the iid, state
+# OPEN/CLOSED (MERGED for an MR), labels [{name}], url the web_url, and
+# repository.nameWithOwner the key's path. Where gh takes a --json field
+# list, these print exactly those fields, as gh does.
+
+# The mappings, as jq definitions to prefix a filter with.
+# shellcheck disable=SC2016
+JQ_GITLAB='
+  def gl_labels: [(.labels // [])[] | {name: (if type == "object" then .name else . end)}];
+  def gl_issue($path): {
+    repository: {nameWithOwner: $path, name: ($path | split("/") | last)},
+    number: .iid, title, body: (.description // ""), labels: gl_labels,
+    url: .web_url, createdAt: .created_at, updatedAt: .updated_at,
+    state: (if .state == "opened" then "OPEN" else "CLOSED" end),
+    stateReason: null};
+  def gl_mr: {
+    number: .iid, title, body: (.description // ""), url: .web_url,
+    headRefName: .source_branch, baseRefName: .target_branch, labels: gl_labels,
+    state: ({opened: "OPEN", locked: "OPEN", closed: "CLOSED", merged: "MERGED"}[.state] // "UNKNOWN")};
+  def gl_comments: map(select(.system | not) | {body, createdAt: .created_at, author: {login: .author.username}});
+  def only($fields): with_entries(select(.key as $k | $fields | split(",") | index($k)));
+'
+
+# _uri <text>: <text> percent-encoded, "/" included.
+_uri() { jq -rn --arg s "$1" '$s | @uri'; }
+
+# _glab_api <key> <endpoint> [glab api flags...]: the response body of
+# <endpoint> under the key's project.
+_glab_api() {
+  glab api --hostname "$(repo_host "$1")" "projects/$(_uri "$(repo_path "$1")")/$2" "${@:3}"
+}
+
+# _glab_pages <key> <endpoint>: every page of a list, as one JSON array.
+_glab_pages() {
+  _glab_api "$1" "$2" --paginate | jq -sc 'map(if type == "array" then . else [.] end) | add // []'
+}
+
+# glab_current_user <host>: the logged-in username.
+glab_current_user() { glab api --hostname "$1" user | jq -r .username; }
+
+# No instance-wide search on GitLab, by design: a shared instance may have
+# other people on the same labels. The tick lists each set-up project
+# (gitlab_projects) with forge_issue_list instead.
+glab_search_issues() {
+  log "error: $1: no instance-wide search on GitLab; list each set-up project instead"
+  return 2
+}
+
+# glab_issue_list <key> <json fields> <label>...: open issues on any of the
+# labels, one query per label (labels= ANDs), merged.
+glab_issue_list() {
+  local key=$1 fields=$2 label all='[]'
+  shift 2
+  for label in "$@"; do
+    all=$(printf '%s\n%s\n' "$all" "$(_glab_pages "$key" "issues?state=opened&per_page=100&labels=$(_uri "$label")")" | jq -sc add)
+  done
+  jq -c --arg path "$(repo_path "$key")" --arg f "$fields" \
+    "$JQ_GITLAB"' map(gl_issue($path)) | unique_by(.number) | map(only($f))' <<<"$all"
+}
+
+# glab_issue_view <key> <n> <json fields> [jq filter]. comments are the
+# human notes, oldest first; closedByPullRequestsReferences the MRs that
+# close it (closed_by), each with merged true or false.
+glab_issue_view() {
+  local key=$1 n=$2 fields=$3 filter=${4:-} issue comments='[]' closers='[]' out
+  issue=$(_glab_api "$key" "issues/$n")
+  if [[ ",$fields," == *,comments,* ]]; then
+    comments=$(_glab_pages "$key" "issues/$n/notes?sort=asc&order_by=created_at&per_page=100" | jq -c "$JQ_GITLAB gl_comments")
+  fi
+  if [[ ",$fields," == *,closedByPullRequestsReferences,* ]]; then
+    closers=$(_glab_pages "$key" "issues/$n/closed_by?per_page=100" \
+      | jq -c 'map({number: .iid, url: .web_url, merged: (.state == "merged")})')
+  fi
+  out=$(jq -c --arg path "$(repo_path "$key")" --arg f "$fields" \
+          --argjson comments "$comments" --argjson closers "$closers" \
+          "$JQ_GITLAB"' gl_issue($path) + {comments: $comments, closedByPullRequestsReferences: $closers} | only($f)' <<<"$issue")
+  if [[ -n "$filter" ]]; then jq -r "$filter" <<<"$out"; else echo "$out"; fi
+}
+
+# glab_issue_edit_labels <key> <n> <add> [remove...]: one edit.
+glab_issue_edit_labels() {
+  local key=$1 n=$2 add=$3 remove
+  shift 3
+  remove=$(IFS=,; echo "$*")
+  _glab_api "$key" "issues/$n" -X PUT -f "add_labels=$add" ${remove:+-f "remove_labels=$remove"} >/dev/null
+}
+
+# glab_issue_comment <key> <n> <body>
+glab_issue_comment() {
+  _glab_api "$1" "issues/$2/notes" -X POST -f "body=$3" >/dev/null
+}
+
+# glab_pr_list <key>: open MRs, in the shape gh_pr_list prints.
+glab_pr_list() {
+  _glab_pages "$1" "merge_requests?state=opened&per_page=100" \
+    | jq -c "$JQ_GITLAB"' map(gl_mr | {number, title, body, url, headRefName})'
+}
+
+# glab_pr_view <key> <n> <json fields> [jq filter]
+glab_pr_view() {
+  local key=$1 n=$2 fields=$3 filter=${4:-} mr comments='[]' out
+  mr=$(_glab_api "$key" "merge_requests/$n")
+  if [[ ",$fields," == *,comments,* ]]; then
+    comments=$(_glab_pages "$key" "merge_requests/$n/notes?sort=asc&order_by=created_at&per_page=100" | jq -c "$JQ_GITLAB gl_comments")
+  fi
+  out=$(jq -c --arg f "$fields" --argjson comments "$comments" \
+          "$JQ_GITLAB"' gl_mr + {comments: $comments} | only($f)' <<<"$mr")
+  if [[ -n "$filter" ]]; then jq -r "$filter" <<<"$out"; else echo "$out"; fi
+}
+
+# glab_label_list <key>: label names, one per line, the project's and its
+# groups' (a group label counts as present).
+glab_label_list() {
+  _glab_pages "$1" "labels?include_ancestor_groups=true&per_page=100" | jq -r '.[].name'
+}
+
+# glab_label_create <key> <label>: needs the Maintainer role. GitLab requires
+# a color; gh picks one at random, this one is GitLab's default blue.
+glab_label_create() {
+  _glab_api "$1" labels -X POST -f "name=$2" -f "color=#428BCA" >/dev/null
+}
+
+# glab_clone <key> <dir>: glab clones <host>/<path> from its configured host,
+# over the protocol set there.
+glab_clone() {
+  glab repo clone "$1" "$2" -- -q
+}
+
 # migrate_state <owner>: rewrite state written before keys had hosts.
 # Idempotent: it finds old entries by shape, so it runs at the start of every
 # tick and --cleanup, before anything reads state, and changes nothing once
@@ -247,7 +414,8 @@ gh_clone() {
 #   launches.json .full/.repo      -> .repo = github.com/<owner>/<repo>, no .full
 #   resumes.json, snapshot.json    keys <owner>/<repo>#n -> github.com/<owner>/<repo>#n
 #   orphans.json                   the same, for its entries
-#   alerted/<kind>:<owner>__<repo>[#n] -> alerted/<kind>:github.com__<owner>__<repo>[#n]
+#   alerted/<kind>:<owner>__<repo>[#n]            -> alerted/<kind>:github.com%2F<owner>%2F<repo>[#n]
+#   alerted/<kind>:github.com__<owner>__<repo>[#n] -> the same (see marker_name)
 migrate_state() {
   local owner=$1 f name kind rest target old new
   # Setup markers: an old one is a plain file directly under setup/; new ones
@@ -287,20 +455,35 @@ migrate_state() {
   _migrate_json orphans.json 'map(normalize_key) | unique'
   unset -f _migrate_json
 
-  # Alert markers for a repo or ticket: <kind>:<owner>__<repo>[#n]. An old
-  # one has no dot before its first "__" (a login has none, a host has).
+  # Alert markers for a repo or ticket spelled "/" as "__", and before hosts
+  # had no host: <kind>:<owner>__<repo>[#n] (no dot before the first "__": a
+  # login has none, a host has) or <kind>:github.com__<owner>__<repo>[#n].
+  # Both become <kind>:github.com%2F<owner>%2F<repo>[#n]. Only the first one
+  # or two "__" are separators: a repo name may hold "__" itself. Nothing
+  # but GitHub had markers then.
   if [[ -d "$STATE_DIR/alerted" ]]; then
     for f in "$STATE_DIR/alerted"/*; do
       [[ -f "$f" ]] || continue
       name=$(basename "$f"); kind=${name%%:*}; rest=${name#*:}
       case "$kind" in failed|held|orphan|needs_setup) ;; *) continue ;; esac
-      [[ "$rest" == *__* && "${rest%%__*}" != *.* ]] || continue
-      target="$STATE_DIR/alerted/$kind:github.com__$rest"
+      [[ "$rest" == *__* && "$rest" != *%2F* ]] || continue
+      [[ "$rest" == github.com__* ]] && rest=${rest#github.com__}
+      [[ "${rest%%__*}" != *.* ]] || continue
+      target="$STATE_DIR/alerted/$kind:github.com%2F${rest%%__*}%2F${rest#*__}"
       if [[ -e "$target" ]]; then rm -f "$f"; else mv "$f" "$target"; fi
     done
   fi
   return 0
 }
+
+# marker_name <key>: an alert marker's file name for <key>, each "/" spelled
+# %2F. Unambiguous both ways: no host, owner, repo or GitLab path holds a
+# "%". (Markers once spelled "/" as "__", which a nested GitLab path or a
+# GitHub repo named a__b made lossy; migrate_state rewrites them.)
+marker_name() { echo "${1//\//%2F}"; }
+
+# marker_key <name>: the key a marker name spells.
+marker_key() { echo "${1//%2F//}"; }
 
 # alert <key> <title> <message> [url]: one Pushover alert per key, until the
 # key's marker is removed (forget_run_alerts on a new run, --cleanup on a
@@ -309,7 +492,8 @@ migrate_state() {
 # A failed POST is logged and never fails the caller.
 alert() {
   local key=$1 title=$2 message=$3 url=${4:-}
-  local file="$STATE_DIR/alerted/${key//\//__}"
+  local file
+  file="$STATE_DIR/alerted/$(marker_name "$key")"
   if [[ -e "$file" ]]; then
     return 0
   fi
@@ -332,7 +516,8 @@ alert() {
 # markers so a new run (a relabel to agent:ready, a launch) can alert once
 # more. Markers for other keys are kept.
 forget_run_alerts() {
-  local key=${1//\//__}
+  local key
+  key=$(marker_name "$1")
   rm -f "$STATE_DIR/alerted/failed:$key" "$STATE_DIR/alerted/held:$key"
 }
 

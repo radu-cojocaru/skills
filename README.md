@@ -86,10 +86,13 @@ It creates `~/skills-factory`, a detached worktree of this repo on `origin/main`
 Then, once per repo:
 
 ```bash
-~/skills-factory/factory/setup-repo.sh <owner/repo>
+~/skills-factory/factory/setup-repo.sh <owner/repo>                 # GitHub
+~/skills-factory/factory/setup-repo.sh <host>/<group>/<project>     # GitLab
 ```
 
-It clones the repo to `$REPOS_DIR/<repo>` if needed, creates the labels the ship skills need, notes when the repo's `CLAUDE.md` has no **Shipping** section, and checks the clone is trusted by Claude Code. A fresh clone is not; the script prints the `claude` command to run once to accept the trust prompt. It writes `~/.claude.json` never. The tick only launches in repos the script has marked set up.
+It clones the repo to `$REPOS_DIR/<repo>` (a GitLab project to `$REPOS_DIR/<host>/<full-path>`) if needed, creates the labels the ship skills need, notes when the repo's `CLAUDE.md` has no **Shipping** section, and checks the clone is trusted by Claude Code. A fresh clone is not; the script prints the `claude` command to run once to accept the trust prompt. It writes `~/.claude.json` never. The tick only launches in repos the script has marked set up. On GitLab, creating project labels needs the Maintainer role (a label that already exists on a group above counts); without it the script says so and writes no marker.
+
+**GitLab.** Off until `GITLAB_HOST` is set in `config.env`. Log glab in once with `glab auth login --hostname <host>`; cron reads that login from `$HOME`, and no token goes in `config.env`. `install.sh` reports glab's state when `GITLAB_HOST` is set. On GitLab the factory looks only at projects `setup-repo.sh` has set up: it never searches the instance, where other people may use the same labels.
 
 `factory/ship-tick.sh --dry-run` runs every check the tick makes, prints per repo what it would launch and the usage gate's state, and launches and records nothing.
 
@@ -105,16 +108,17 @@ Run the checks with `factory/test.sh`.
 | `SESSION_MAX_PCT` | `70` | skip launches at or above this 5-hour usage |
 | `WEEKLY_MAX_PCT` | `90` | skip launches at or above this weekly usage |
 | `DEFAULT_MODEL` | `sonnet` | model when the ticket has no `model:*` label |
-| `REPOS_DIR` | `$HOME` | where repo clones live (`$REPOS_DIR/<repo>` for a GitHub repo) |
+| `REPOS_DIR` | `$HOME` | where repo clones live (`$REPOS_DIR/<repo>` for a GitHub repo, `$REPOS_DIR/<host>/<full-path>` for a GitLab project) |
 | `EXCLUDE_REPOS` | empty | space-separated repo names to skip |
 | `WWW_DIR` | `/srv/ship-factory/www` | where the dashboard page is written |
 | `PUSHOVER_TOKEN`, `PUSHOVER_USER` | empty | alerts; without them, log only |
 | `STALE_MINUTES` | `60` | a `working` session whose transcript has not changed for this long counts as dead |
 | `NODE_BIN_DIR` | fnm's `default` alias | prepended to `PATH` so cron finds `node` |
+| `GITLAB_HOST` | empty | the GitLab instance to ship from as well; empty turns GitLab off, and glab is never called |
 
 State lives in `~/skills-factory/factory/.local/state/`: the lock, setup markers, launch records, the usage gate's reset time, the event log and the last-tick heartbeat.
 
-State keys every repo as `<host>/<full-path>` (`github.com/<owner>/<repo>`), and every ticket as `<repo key>#<n>`. A setup marker is the file `state/setup/<host>/<full-path>`. GitHub clones stay at `$REPOS_DIR/<repo>`. Each tick starts by rewriting state from before keys had hosts (`<owner>/<repo>`, `state/setup/<repo>`); it finds old entries by shape, so it changes nothing once done. The event log is never rewritten: the dashboard reads its old keys as GitHub ones.
+State keys every repo as `<host>/<full-path>` (`github.com/<owner>/<repo>`, `gitlab.example.com/<group>/<sub>/<project>`), and every ticket as `<repo key>#<n>`. A setup marker is the file `state/setup/<host>/<full-path>`. GitHub clones stay at `$REPOS_DIR/<repo>`. Each tick starts by rewriting state from before keys had hosts (`<owner>/<repo>`, `state/setup/<repo>`); it finds old entries by shape, so it changes nothing once done. The event log is never rewritten: the dashboard reads its old keys as GitHub ones.
 
 Two warnings:
 
@@ -125,9 +129,9 @@ Two warnings:
 
 Every 5 minutes the tick takes a lock, then:
 
-1. **Records.** One search across the owner's private repos for open tickets on `agent:working`, `agent:review`, `agent:done` or `agent:failed`, plus each repo's open PRs. It compares them with the last snapshot and appends one event per change (claimed, review, PR opened, held, merged, closed, failed) to the event log. This is the dashboard's only data source; `/ship-bg` knows nothing about it.
+1. **Records.** One search across the owner's private GitHub repos, and one list per set-up GitLab project, for open tickets on `agent:working`, `agent:review`, `agent:done` or `agent:failed`, plus each repo's open PRs. It compares them with the last snapshot and appends one event per change (claimed, review, PR opened, held, merged, closed, failed) to the event log. This is the dashboard's only data source; `/ship-bg` knows nothing about it.
 2. **Checks the runs.** A ticket on `agent:working` or `agent:review` whose session is not live (not `working` or `blocked`, or its transcript untouched for `STALE_MINUTES`) is resumed once with `claude --bg --resume`. Stale again after that, it is relabelled `agent:failed` with a comment. A ticket with no matching session at all is flagged, never relabelled. A launch whose `/ship-bg` ended without claiming its ticket is relabelled `agent:failed` too, so the factory does not relaunch it every tick.
-3. **Finds work.** Ready tickets grouped by repo. A repo launches only when `setup-repo.sh` has marked it set up, nothing is in flight there (asked of the repo directly, since search trails label changes), and no launch from the last 10 minutes is still starting.
+3. **Finds work.** Ready tickets grouped by repo, from the same GitHub search and GitLab project lists. A repo launches only when `setup-repo.sh` has marked it set up, nothing is in flight there (asked of the repo directly, since search trails label changes), and no launch from the last 10 minutes is still starting.
 4. **Checks usage.** `claude -p /usage` costs nothing and reports the 5-hour and weekly limits. At or above `SESSION_MAX_PCT` or `WEEKLY_MAX_PCT` the gate closes until the reset time and `/usage` is not called again before then. A per-model weekly limit skips only that model's tickets.
 5. **Launches** the oldest ready ticket in each free repo from its clone, with the same flags `/ship-ticket` uses, on the model the `model:*` label names or `DEFAULT_MODEL`.
 6. **Renders the dashboard** and writes the last-tick heartbeat.
@@ -176,7 +180,7 @@ Without the directory the tick logs that the page was not rendered and carries o
 
 The ticket skills work on GitHub and GitLab. They say what to do ("label the issue `agent:working`", "open the PR") and leave the command to the model. A repo is on GitHub when `origin`'s host is `github.com`, and on GitLab otherwise; a `Forge: github` or `Forge: gitlab` line in its `CLAUDE.md` overrides that. The commands whose wording matters, such as opening a PR with an explicit title, watching CI, or squash-merging, are in `skills/forge/forge-github.md` and `skills/forge/forge-gitlab.md`.
 
-On GitLab, deploys are not watched yet: every `agent` after-merge step goes to a human. The factory is GitHub-only for now; its forge calls go through per-operation dispatchers in `factory/lib.sh` (`forge_issue_view`, `forge_pr_list`, …), and any other host fails with a clear error.
+On GitLab, deploys are not watched yet: every `agent` after-merge step goes to a human. The factory's forge calls go through per-operation dispatchers in `factory/lib.sh` (`forge_issue_view`, `forge_pr_list`, …): `github.com` runs the `gh_*` backend, `GITLAB_HOST` the `glab_*` one, which maps GitLab's REST answers to the same JSON `gh` gives, and any other host fails with a clear error.
 
 ## Claude Code skills
 
